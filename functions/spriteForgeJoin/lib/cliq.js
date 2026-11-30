@@ -215,6 +215,28 @@ function releaseCard(req, { release: r, request }) {
 }
 
 /** Public address of an API path of this function ("" when APP_URL / API_PUBLIC_URL are not set), e.g. for a card image. */
+/**
+ * One card about a GROUP of requested icons. approveAll ("designer" | "ui"): the reader is an approver of that audit and
+ * gets an "Approve all" button. Its key is "approve:g-<groupId>", so the bot's button function needs no change: it asks
+ * for a note and calls POST /api/cliq/action with requestId "g-<groupId>". Rejecting single icons happens in the tool.
+ */
+function groupCard(req, { group, first, title, intro, icons, approveAll }) {
+    const list = Array.isArray(icons) ? icons : [];
+    const rows = [];
+    if (String(group.name || "").trim()) rows.push({ Group: String(group.name).trim() });
+    rows.push({ "Requested by": group.requestedByName || group.requestedBy || "" }, { "Move to": branchOf(group) }, { Icons: String(list.length) });
+    if (group.note) rows.push({ "Requester's note": String(group.note).slice(0, 300) });
+    const names = list.slice(0, 15).map((x) => "• " + x.name + (x.note ? " — " + String(x.note).slice(0, 120) : "")).join("\n") + (list.length > 15 ? `\n+ ${list.length - 15} more` : "");
+    const slides = [];
+    const img = first ? previewUrl(first) : "";
+    if (img) slides.push({ type: "images", title: "First icon", data: [img] });
+    slides.push({ type: "label", title: "", data: rows });
+    if (names) slides.push({ type: "text", title: "Icons", data: names });
+    const buttons = [];
+    if (approveAll) buttons.push({ label: "Approve all", type: "+", key: `approve:g-${group.ROWID}`, action: { type: "invoke.function", data: { name: fnName() } } });
+    return { text: intro, card: { title, theme: "modern-inline" }, slides, buttons: buttons.concat(first ? openButton(req, first) : []) };
+}
+
 const publicUrl = (apiPath) => { const base = apiBase(); return base ? `${base}/api/${String(apiPath).replace(/^\/+/, "")}` : ""; };
 
-module.exports = { sendCliq, isConfigured, cliqBase, publicUrl, approvalCard, pushCard, statusCard, releaseCard, previewUrl, previewSig, validPreviewSig };
+module.exports = { sendCliq, isConfigured, cliqBase, publicUrl, approvalCard, pushCard, statusCard, releaseCard, groupCard, previewUrl, previewSig, validPreviewSig };

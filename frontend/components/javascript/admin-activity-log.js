@@ -113,12 +113,13 @@
       if (view.user && f.who !== view.user) return false;
       if (!q) return true;
       var m = f.meta || {};
-      return [f.label, f.who, f.name, f.text, m.icon, m.version, m.npmUser, m.machine, m.agent, m.ip, m.branch, m.actor].join(' ').toLowerCase().indexOf(q) >= 0;
+      return [f.label, f.who, f.name, f.text, m.icon, m.group, m.version, m.npmUser, m.machine, m.agent, m.ip, m.branch, m.actor].join(' ').toLowerCase().indexOf(q) >= 0;
     });
   }
   function details(f) {
     var m = f.meta || {}, bits = [];
     if (f.text) bits.push(esc(f.text));
+    if (m.group) bits.push('group ' + esc(m.group));
     if (m.npmUser) bits.push('npm user <span class="al-mono">' + esc(m.npmUser) + '</span>');
     if (m.machine) bits.push('machine ' + esc(m.machine));
     if (m.agent) bits.push(esc(m.agent));

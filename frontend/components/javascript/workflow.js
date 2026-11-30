@@ -42,7 +42,7 @@
   // Timeline action labels for stored actions like designer_approved.
   var ACTION_LABEL = { requested: 'requested (mock)', requested_master: 'requested (master)', pushed: 'pushed',
     pushed_mock: 'pushed to mock', pushed_master: 'approved + pushed to master', admin_declined: 'declined by admin', admin_rejected: 'rejected by admin',
-    npm_published: 'published to npm', npm_publish_failed: 'npm publish failed', npm_republish_requested: 're-publish requested',
+    resubmitted: 'fixed and resubmitted', npm_published: 'published to npm', npm_publish_failed: 'npm publish failed', npm_republish_requested: 're-publish requested',
     cliq_sent: 'Cliq message sent', cliq_failed: 'Cliq message failed', notify_failed: 'notification failed' };
   function actionLabel(action) {
     var m = /^(designer|ui)_(approved|rejected)$/.exec(action);
@@ -384,6 +384,7 @@
             '<label id="lreqTargetWrap">Sprite for the mock verification<select id="lreqTarget">' +
               Object.keys(TARGETS).map(function (k) { return '<option value="' + k + '">' + esc(TARGETS[k]) + '</option>'; }).join('') +
             '</select></label>' +
+            '<label id="lreqNameWrap">Group name <input id="lreqName" type="text" maxlength="80" placeholder="Optional, for example: Kiosk icons" autocomplete="off"></label>' +
             '<label>Note<textarea id="lreqNote" rows="3" maxlength="1000" placeholder="Where will they be used?"></textarea></label>' +
           '</div>' +
           '<div class="lreq-foot">' +
@@ -410,8 +411,9 @@
         '<span class="vf-pill-tag vf-stage-' + x.stage + '">' + (x.stage === 'master' ? 'push to master' : 'mock verification') + '</span></div>';
     }).join(''));
     $('#lreqTargetWrap').toggleClass('hidden', !mocks);
-    $('#lreqNote').val('');
-    $('#lreqSubmit').prop('disabled', false).text('Submit ' + req.length + ' request' + (req.length === 1 ? '' : 's'));
+    $('#lreqNote').val(''); $('#lreqName').val('');
+    $('#lreqNameWrap').toggleClass('hidden', req.length < 2);
+    $('#lreqSubmit').prop('disabled', false).text(req.length === 1 ? 'Submit request' : 'Submit ' + req.length + ' icons as ' + (mocks && masters ? 'two groups' : 'one group'));
     $('#libReqDialog').removeClass('hidden');
   }
   $(document).on('click', '#libReqSelectedBtn', openRequestDialog);
@@ -427,32 +429,42 @@
     SF.switchPage('wfrequests');
   }
 
-  // One request per icon, sent one after the other (the server records and mails each on its own).
+  // Who was told about a new group: the Visual audit approvers (never the person who made the request).
+  function notifiedText(res) {
+    var n = res.notified || {};
+    if (res.selfOnly) return 'nobody was notified: you are the only Visual audit approver, and an approver cannot review their own request';
+    if (!n.approvers) return 'nobody was notified: there is no Visual audit approver in Members yet';
+    return 'Visual audit approvers (' + n.approvers + '): mail ' + n.designer + ' sent' + (n.failed ? ', ' + n.failed + ' failed' + (n.error ? ' (' + n.error + ')' : '') : '') +
+      ', Cliq ' + n.cliq + ' sent' + (n.cliqFailed ? ', ' + n.cliqFailed + ' failed' + (n.cliqError ? ' (' + n.cliqError + ')' : '') : '') +
+      (n.local ? ' (local run: logged, not delivered)' : '') + '. You do not get a message for your own request.';
+  }
+
+  // The ticked icons are requested together as ONE group (one per branch): one call, and one message to the approvers.
   $(document).on('click', '#lreqSubmit', function () {
     var req = requestableSelection();
     if (!req.length) { closeRequestDialog(); return; }
-    var $btn = $(this).prop('disabled', true), target = $('#lreqTarget').val(), note = $('#lreqNote').val();
-    var done = 0, failed = [], total = req.length, lastId = null;
-    req.reduce(function (chain, x) {
-      return chain.then(function () {
-        var ic = x.ic, onMock = mockSpriteOf(ic);
-        $btn.text('Submitting ' + (done + failed.length + 1) + ' of ' + total + '…');
-        return api('POST', 'requests', {
-          symbolId: ic.symbolId, sprite: ic.sprite, iconName: ic.name, svg: ic.svgContent, stage: x.stage,
-          inMock: onBranch(ic, 'mock'), inMaster: onBranch(ic, 'master'), drawing: uiFingerprint(ic),
-          targetSprite: x.stage === 'master' && onMock ? onMock : target, note: note
-        }).then(function (res) { done++; lastId = res && res.request && res.request.ROWID; }, function (e) { failed.push(ic.name + ': ' + (e && e.message || 'failed')); });
-      });
-    }, Promise.resolve()).then(function () {
+    var $btn = $(this).prop('disabled', true), label = $btn.text(), target = $('#lreqTarget').val(), total = req.length, created = 0, firstId = null;
+    var icons = req.map(function (x) {
+      var ic = x.ic, onMock = mockSpriteOf(ic);
+      return { symbolId: ic.symbolId, sprite: ic.sprite, iconName: ic.name, svg: ic.svgContent, stage: x.stage,
+        inMock: onBranch(ic, 'mock'), inMaster: onBranch(ic, 'master'), drawing: uiFingerprint(ic), targetSprite: x.stage === 'master' && onMock ? onMock : target };
+    });
+    $btn.text('Submitting ' + total + ' icon' + (total === 1 ? '' : 's') + '…');
+    api('POST', 'request-groups', { name: $('#lreqName').val(), note: $('#lreqNote').val(), targetSprite: target, icons: icons }).then(function (res) {
+      created = res.created || 0;
+      var groups = res.groups || [], refused = res.refused || [];
+      firstId = groups[0] && groups[0].firstRequest;
       closeRequestDialog();
-      SF.showToast(done + ' of ' + total + ' request' + (total === 1 ? '' : 's') + ' submitted' +
-        (failed.length ? ' · failed: ' + failed.slice(0, 3).join('; ') + (failed.length > 3 ? ' …' : '') : '. Approvers get a mail and a Cliq bot message per request.'));
+      SF.showToast(created + ' of ' + total + ' icon' + (total === 1 ? '' : 's') + ' requested' +
+        (groups.length > 1 ? ' in ' + groups.length + ' groups' : created > 1 ? ' as one group' : '') +
+        (refused.length ? ' · not requested: ' + refused.slice(0, 3).map(function (x) { return x.name + ': ' + x.message; }).join('; ') + (refused.length > 3 ? ' …' : '') : '') +
+        (created ? ' · ' + notifiedText(res) : ''));
       return loadStatuses().catch(function () {});
     }).then(function () {
       if (typeof SF.renderLibraryGrid === 'function') SF.renderLibraryGrid();
       updateBulkRequest();
-      if (done) showNewRequests(done === 1 ? lastId : null);
-    });
+      if (created) showNewRequests(created === 1 ? firstId : null);
+    }).catch(function (e) { fail(e); $btn.prop('disabled', false).text(label); });
   });
 
   // ── Request Icon page ────────────────────────────────────────────────────
@@ -607,6 +619,9 @@
     $('#wfRequestsList').html('<div class="vf-empty">Loading…</div>');
     return api('GET', 'requests').then(function (r) {
       wf.requests = r.requests || [];
+      wf.groupsById = {};
+      (r.groups || []).forEach(function (g) { wf.groupsById[String(g.id)] = g; });
+      if (r.me && !wf.email) wf.email = r.me;
       // After an approval or a push the request is in the next step: open that step's tab and mark the row(s).
       if (wf.follow) {
         var ids = wf.follow.map(String); wf.follow = null;
@@ -725,6 +740,259 @@
   }
   function branchCell(r) { return stageTag(r) + '<div class="vf-sub">' + targetText(r) + '</div>'; }
 
+  // ── request groups: the icons a person requested together are listed, reviewed and resubmitted together ──────
+  // wf.groupsById: id → { name, note, stage, requestedBy, requestedByName, at } from GET requests. A request made
+  // before groups (no groupId) is shown as its own one-icon block without the group buttons.
+  // wf.pick: ids ticked in the Visual audit / UI audit / Rejected tabs (the Ready tab has its own push selection).
+  function groupOfReq(r) { return r && r.groupId ? (wf.groupsById || {})[String(r.groupId)] || null : null; }
+  function blocksOf(rows) {
+    var order = [], byId = {};
+    rows.forEach(function (r) {
+      var key = r.groupId ? 'g' + r.groupId : 'r' + r.ROWID;
+      if (!byId[key]) { byId[key] = { key: key, gid: r.groupId ? String(r.groupId) : '', group: groupOfReq(r), rows: [] }; order.push(byId[key]); }
+      byId[key].rows.push(r);
+    });
+    return order;
+  }
+  function isMine(r) { return !!wf.email && String(r.requestedBy || '').toLowerCase() === String(wf.email).toLowerCase(); }
+  // What a tick can be used for on this row, per tab.
+  function pickable(tab, r) {
+    if (!r.groupId) return false; // a request made before groups: its own Review button and detail do the work
+    if (tab === 'visual' || tab === 'ui') return !!r.canReview || ((isMine(r) || wf.role === 'admin') && r.status === 'pending');
+    if (tab === 'rejected') return isMine(r) || wf.role === 'admin';
+    return false;
+  }
+  function pickCell(tab) {
+    return function (r) {
+      return pickable(tab, r) ? '<label class="vf-check" title="Select this icon"><input type="checkbox" data-vf-pick="' + esc(r.ROWID) + '" data-gid="' + esc(r.groupId) + '" aria-label="Select ' + esc(r.iconName) + '"></label>' : '';
+    };
+  }
+  function groupTotal(gid) { return (wf.requests || []).filter(function (r) { return String(r.groupId || '') === String(gid); }).length; }
+  function groupDate(g) {
+    var d = g && g.at ? new Date(g.at) : null;
+    return d && !isNaN(d.getTime()) ? d.toLocaleDateString(undefined, { day: '2-digit', month: 'short' }) + ', ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : '';
+  }
+  // The heading of one block: who requested how many icons, and what can be done with the ticked ones.
+  // Which group of a tab is open: the one the person opened, else the one holding the open / just moved request,
+  // else the first one. wf.groupOpen[tab] is '' when the person closed every group.
+  function openGroupKey(tab, blocks) {
+    wf.groupOpen = wf.groupOpen || {};
+    var has = function (key) { return blocks.some(function (b) { return b.key === key; }); };
+    var holding = function (ids) { return blocks.filter(function (b) { return b.rows.some(function (r) { return ids.indexOf(String(r.ROWID)) >= 0; }); })[0]; };
+    var moved = wf.flash && holding(wf.flash);
+    if (moved) wf.groupOpen[tab] = moved.key; // approved / pushed / resubmitted icons just arrived in this group
+    var cur = wf.groupOpen[tab];
+    if (cur === '' || (cur && has(cur))) return cur;
+    var withOpen = wf.openId ? holding([String(wf.openId)]) : null;
+    return (wf.groupOpen[tab] = (withOpen || blocks[0] || { key: '' }).key);
+  }
+  $(document).on('click', '.vf-group-row', function (e) {
+    if ($(e.target).closest('button, label, input, a').length) return; // a button or a checkbox of the heading
+    wf.groupOpen = wf.groupOpen || {};
+    var key = String($(this).data('vf-group'));
+    wf.groupOpen[wf.reqTab] = wf.groupOpen[wf.reqTab] === key ? '' : key;
+    renderRequestsList();
+  });
+  $(document).on('keydown', '.vf-group-row', function (e) { if ((e.key === 'Enter' || e.key === ' ') && e.target === this) { e.preventDefault(); $(this).trigger('click'); } });
+
+  function groupHeadHtml(tab, b, colCount, open) {
+    var g = b.group, first = b.rows[0], n = b.rows.length, total = b.gid ? groupTotal(b.gid) : 1;
+    var who = (g && (g.requestedByName || g.requestedBy)) || first.requestedByName || first.requestedBy || '';
+    var title = g && g.name ? esc(g.name) : n + ' icon' + (n === 1 ? '' : 's');
+    var bits = [(g && g.name ? n + ' icon' + (n === 1 ? '' : 's') : '') + (total > n ? (g && g.name ? ' here' : ' here') + ' · ' + total + ' in the group' : ''), 'requested by ' + esc(who), esc(groupDate(g))].filter(function (x) { return x && x.trim(); });
+    var forMe = b.rows.filter(function (r) { return r.canReview || r.canPush; }).length;
+    // The group's own checkbox: with the icons when it is open; in Ready to push always (tick a group, push it).
+    var canPickAny = (open || tab === 'ready') && b.rows.some(function (r) { return tab === 'ready' ? !!r.canPush : pickable(tab, r); });
+    var check = !canPickAny ? '' : '<label class="vf-check" title="Select all icons of this group"><input type="checkbox" ' + (tab === 'ready' ? 'data-vf-gbatch' : 'data-vf-gpick') + '="' + esc(b.gid) + '" aria-label="Select the group"></label>';
+    var btn = function (act, label, cls, tip) { return '<button type="button" class="btn btn-sm ' + cls + '" data-vf-gact="' + act + '" data-gid="' + esc(b.gid) + '" title="' + esc(tip) + '">' + label + '</button>'; };
+    var acts = '';
+    if (!open) acts = ''; // the buttons belong to the icon list: they show when the group is open
+    else if (b.gid && (tab === 'visual' || tab === 'ui')) {
+      var audit = tab === 'ui' ? 'UI audit' : 'Visual audit';
+      if (b.rows.some(function (r) { return r.canReview; })) {
+        acts += btn('approve-sel', 'Approve selected', 'btn-primary vf-btn-approve', 'Approve the ticked icons in the ' + audit) +
+          btn('reject-sel', 'Reject selected…', 'btn-ghost vf-btn-reject', 'Reject the ticked icons, with a reason for each') +
+          btn('approve-all', 'Approve all', 'btn-ghost vf-pill', 'Approve every icon of this group that waits for your ' + audit) +
+          btn('reject-all', 'Reject all…', 'btn-ghost vf-pill', 'Reject every icon of this group that waits for your ' + audit);
+      }
+      if (b.rows.some(function (r) { return (isMine(r) || wf.role === 'admin') && r.status === 'pending'; })) {
+        acts += btn('withdraw-sel', 'Withdraw selected', 'btn-ghost vf-pill', 'Take the ticked icons back out of the audit') +
+          btn('withdraw-all', 'Withdraw group', 'btn-ghost vf-pill', 'Take every icon of this group that is still in audit back');
+      }
+      if (wf.role === 'admin') acts += btn('remind', 'Remind approvers', 'btn-ghost vf-pill', 'Send one message again to the approvers this group waits for');
+    } else if (b.gid && tab === 'rejected' && b.rows.some(function (r) { return pickable(tab, r); })) {
+      acts += btn('resubmit-sel', 'Fix and resubmit selected', 'btn-primary', 'Send the ticked icons back into the audit with their current Library drawing') +
+        btn('resubmit-all', 'Resubmit all', 'btn-ghost vf-pill', 'Send every rejected icon of this group back into the audit');
+    }
+    return '<tr class="vf-group-row' + (open ? ' is-open' : '') + '" data-vf-group="' + esc(b.key) + '" tabindex="0" role="button" aria-expanded="' + !!open + '" title="' + (open ? 'Hide' : 'Show') + ' the icons of this group">' +
+      '<td colspan="' + colCount + '"><div class="vf-group-head">' +
+      '<svg class="vf-group-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>' + check +
+      '<div class="vf-group-title"><b>' + title + '</b><span class="vf-msg">' + bits.join(' · ') + '</span>' +
+        (forMe ? '<span class="vf-group-mine" title="Waiting for you">' + forMe + ' for you</span>' : '') +
+        (g && g.note ? '<span class="vf-group-note" title="' + esc(g.note) + '">' + esc(g.note) + '</span>' : '') + '</div>' +
+      (acts ? '<div class="vf-group-acts">' + acts + '</div>' : '') + '</div></td></tr>';
+  }
+  // Counts on the buttons, heading checkboxes and what is enabled: after every tick and every redraw.
+  function updatePicks() {
+    wf.pick = wf.pick || {};
+    var onPage = {};
+    $('#wfRequestsList [data-vf-pick]').each(function () { onPage[String($(this).data('vf-pick'))] = true; });
+    Object.keys(wf.pick).forEach(function (id) { if (!onPage[id]) delete wf.pick[id]; }); // not in this tab any more
+    $('#wfRequestsList [data-vf-pick]').each(function () { $(this).prop('checked', !!wf.pick[String($(this).data('vf-pick'))]); });
+    $('#wfRequestsList [data-vf-gpick]').each(function () {
+      var gid = String($(this).data('vf-gpick')), $boxes = $('#wfRequestsList [data-vf-pick][data-gid="' + gid + '"]');
+      var n = $boxes.filter(':checked').length;
+      $(this).prop('checked', n > 0 && n === $boxes.length).prop('indeterminate', n > 0 && n < $boxes.length);
+      var $acts = $(this).closest('.vf-group-head').find('[data-vf-gact]');
+      $acts.filter('[data-vf-gact$="-sel"]').each(function () {
+        var $b = $(this), base = $b.data('base') || $b.text();
+        $b.data('base', base).prop('disabled', !n).text(n ? base.replace('selected', n + ' selected') : base);
+      });
+    });
+  }
+  $(document).on('change', '[data-vf-pick]', function () {
+    wf.pick = wf.pick || {};
+    var id = String($(this).data('vf-pick'));
+    if (this.checked) wf.pick[id] = true; else delete wf.pick[id];
+    updatePicks();
+  });
+  $(document).on('change', '[data-vf-gpick]', function () {
+    wf.pick = wf.pick || {};
+    var on = this.checked;
+    $('#wfRequestsList [data-vf-pick][data-gid="' + String($(this).data('vf-gpick')) + '"]').each(function () {
+      var id = String($(this).data('vf-pick'));
+      if (on) wf.pick[id] = true; else delete wf.pick[id];
+    });
+    updatePicks();
+  });
+  // Ready to push: the group's checkbox ticks its icons for "Push selected" (one branch per push, as for single ticks).
+  $(document).on('change', '[data-vf-gbatch]', function () {
+    wf.batch = wf.batch || {};
+    var gid = String($(this).data('vf-gbatch')), on = this.checked, rows = batchable().filter(function (r) { return String(r.groupId || '') === gid; });
+    var picked = batchRows(), stage = picked.length ? stageOf(picked[0]) : (rows[0] ? stageOf(rows[0]) : '');
+    rows.forEach(function (r) { if (on && stageOf(r) === stage) wf.batch[String(r.ROWID)] = true; else if (!on) delete wf.batch[String(r.ROWID)]; });
+    updateBatchBar();
+  });
+
+  // The rows a group button acts on: the ticked ones ("…-sel") or every row of the group in this tab that qualifies.
+  function groupTargets(gid, all, test) {
+    var tab = wf.reqTab, g = GROUPS.filter(function (x) { return x.key === tab; })[0];
+    return (wf.requests || []).filter(function (r) {
+      return String(r.groupId || '') === String(gid) && g && g.test(r) && test(r) && (all || (wf.pick && wf.pick[String(r.ROWID)]));
+    });
+  }
+  function groupTitle(gid, n) { var g = (wf.groupsById || {})[String(gid)]; return g && g.name ? '"' + g.name + '"' : 'this group of ' + n + ' icon' + (n === 1 ? '' : 's'); }
+  function refusedText(list) { return list && list.length ? ' · not done: ' + list.slice(0, 3).map(function (x) { return x.name + ' (' + x.message + ')'; }).join('; ') + (list.length > 3 ? ' …' : '') : ''; }
+  function sendGroupReview(gid, decisions, $btn) {
+    $btn.prop('disabled', true);
+    return api('POST', 'request-groups/' + encodeURIComponent(gid) + '/review', { decisions: decisions }).then(function (res) {
+      var done = res.done || [], ok = done.filter(function (d) { return d.value === 'approved'; }), no = done.filter(function (d) { return d.value === 'rejected'; });
+      SF.showToast((ok.length ? ok.length + ' approved' : '') + (ok.length && no.length ? ', ' : '') + (no.length ? no.length + ' rejected' : '') + (!done.length ? 'Nothing was changed' : '') +
+        refusedText(res.refused) + (done.length ? '. One message was sent for the group.' : ''));
+      wf.pick = {};
+      if (ok.length) wf.follow = ok.map(function (d) { return d.id; }); // the approved icons moved on: show them in their next tab
+      return Promise.all([loadRequests(), loadStatuses()]);
+    }).catch(fail).then(function () { $btn.prop('disabled', false); });
+  }
+
+  // Reject several icons: a reason per icon (one field fills them all).
+  function ensureGroupRejectModal() {
+    if ($('#wfGrpReject').length) return;
+    $('body').append('<div class="vf-modal-overlay hidden" id="wfGrpReject"><div class="vf-modal vf-modal-wide" role="dialog" aria-label="Reject icons">' +
+      '<div class="vf-modal-head"><h3 id="wfGrpRejectTitle">Reject icons</h3><button type="button" class="vf-modal-x" id="wfGrpRejectClose" aria-label="Close">×</button></div>' +
+      '<div class="vf-modal-label">Say what has to change. The requester gets one message with every reason and can fix and resubmit the icons into the same group.</div>' +
+      '<div class="vf-grp-same"><input id="wfGrpSame" class="vf-input" type="text" maxlength="500" placeholder="Same reason for all icons (optional)">' +
+        '<button type="button" class="btn btn-ghost btn-sm vf-pill" id="wfGrpSameBtn">Use for all</button></div>' +
+      '<div class="vf-grp-list" id="wfGrpRejectList"></div>' +
+      '<div class="vf-modal-error hidden" id="wfGrpRejectError"></div>' +
+      '<div class="vf-modal-foot"><button class="btn btn-primary btn-sm vf-pill vf-btn-reject" id="wfGrpRejectSubmit" type="button">Reject</button>' +
+        '<button class="btn btn-ghost btn-sm vf-pill" id="wfGrpRejectCancel" type="button">Cancel</button></div></div></div>');
+  }
+  function openGroupReject(gid, rows) {
+    ensureGroupRejectModal();
+    wf.grpReject = { gid: gid, ids: rows.map(function (r) { return String(r.ROWID); }) };
+    $('#wfGrpRejectTitle').text('Reject ' + rows.length + ' icon' + (rows.length === 1 ? '' : 's') + ' of ' + groupTitle(gid, groupTotal(gid)));
+    $('#wfGrpSame').val(''); $('#wfGrpRejectError').addClass('hidden');
+    $('#wfGrpRejectList').html(rows.map(function (r) {
+      return '<label class="vf-grp-item"><span class="vf-icon-name">' + esc(r.iconName) + '</span>' +
+        '<input class="vf-input" type="text" maxlength="500" data-vf-reason="' + esc(r.ROWID) + '" placeholder="Reason for ' + esc(r.iconName) + '"></label>';
+    }).join(''));
+    $('#wfGrpRejectSubmit').prop('disabled', false).text('Reject ' + rows.length + ' icon' + (rows.length === 1 ? '' : 's'));
+    $('#wfGrpReject').removeClass('hidden');
+    setTimeout(function () { $('#wfGrpSame').trigger('focus'); }, 30);
+  }
+  $(document).on('click', '#wfGrpRejectClose, #wfGrpRejectCancel', function () { $('#wfGrpReject').addClass('hidden'); });
+  $(document).on('click', '#wfGrpSameBtn', function () {
+    var v = $('#wfGrpSame').val().trim();
+    if (v) $('#wfGrpRejectList [data-vf-reason]').each(function () { if (!$(this).val().trim()) $(this).val(v); });
+  });
+  $(document).on('click', '#wfGrpRejectSubmit', function () {
+    var st = wf.grpReject; if (!st) return;
+    var same = $('#wfGrpSame').val().trim(), missing = 0;
+    var decisions = st.ids.map(function (id) {
+      var note = ($('#wfGrpRejectList [data-vf-reason="' + id + '"]').val() || '').trim() || same;
+      if (!note) missing++;
+      return { id: id, decision: 'reject', note: note };
+    });
+    if (missing) { $('#wfGrpRejectError').text(missing + ' icon' + (missing === 1 ? ' has' : 's have') + ' no reason yet. Type one for each, or use the field at the top for all.').removeClass('hidden'); return; }
+    var $b = $(this);
+    sendGroupReview(st.gid, decisions, $b).then(function () { $('#wfGrpReject').addClass('hidden'); });
+  });
+
+  $(document).on('click', '[data-vf-gact]', function (e) {
+    e.stopPropagation();
+    var $btn = $(this), act = String($btn.data('vf-gact')), gid = String($btn.data('gid')), all = /-all$/.test(act), kind = act.replace(/-(sel|all)$/, '');
+    var tab = wf.reqTab, audit = tab === 'ui' ? 'UI audit' : 'Visual audit', rows, name;
+    if (kind === 'approve' || kind === 'reject') {
+      rows = groupTargets(gid, all, function (r) { return !!r.canReview; });
+      if (!rows.length) { SF.showToast(all ? 'No icon of this group is waiting for your ' + audit : 'Tick the icons that wait for your ' + audit + ' first'); return; }
+      name = groupTitle(gid, groupTotal(gid));
+      if (kind === 'reject') { openGroupReject(gid, rows); return; }
+      if (!window.confirm('Approve ' + rows.length + ' icon' + (rows.length === 1 ? '' : 's') + ' of ' + name + ' in the ' + audit + '?\n\n' + rows.map(function (r) { return r.iconName; }).join(', '))) return;
+      sendGroupReview(gid, rows.map(function (r) { return { id: r.ROWID, decision: 'approve', note: '' }; }), $btn);
+    } else if (kind === 'withdraw') {
+      rows = groupTargets(gid, all, function (r) { return r.status === 'pending' && (isMine(r) || wf.role === 'admin'); });
+      if (!rows.length) { SF.showToast(all ? 'No icon of this group can be withdrawn' : 'Tick the icons to withdraw first'); return; }
+      if (!window.confirm('Withdraw ' + rows.length + ' icon' + (rows.length === 1 ? '' : 's') + ' of ' + groupTitle(gid, groupTotal(gid)) + ' from the audit? Their requests are removed.\n\n' + rows.map(function (r) { return r.iconName; }).join(', '))) return;
+      $btn.prop('disabled', true);
+      api('POST', 'request-groups/' + encodeURIComponent(gid) + '/withdraw', { ids: rows.map(function (r) { return r.ROWID; }) }).then(function (res) {
+        SF.showToast((res.done || []).length + ' icon' + ((res.done || []).length === 1 ? '' : 's') + ' withdrawn' + refusedText(res.refused));
+        wf.pick = {};
+        if (wf.openId && (res.done || []).some(function (d) { return String(d.id) === String(wf.openId); })) closeRequest();
+        return Promise.all([loadRequests(), loadStatuses()]);
+      }).catch(fail).then(function () { $btn.prop('disabled', false); });
+    } else if (kind === 'remind') {
+      $btn.prop('disabled', true);
+      api('POST', 'request-groups/' + encodeURIComponent(gid) + '/remind').then(function (res) {
+        SF.showToast(res.failed ? 'Reminder: ' + res.sent + ' sent, ' + res.failed + ' failed' + (res.error ? ' — ' + res.error : '')
+          : res.sent ? 'Reminder sent to ' + res.sent + ' approver' + (res.sent === 1 ? '' : 's') + ' (' + res.waiting + ' icon' + (res.waiting === 1 ? '' : 's') + ' waiting)' : 'Nobody to remind yet');
+      }).catch(fail).then(function () { $btn.prop('disabled', false); });
+    } else if (kind === 'resubmit') {
+      rows = groupTargets(gid, all, function (r) { return r.status === 'rejected' && (isMine(r) || wf.role === 'admin'); });
+      if (!rows.length) { SF.showToast(all ? 'No rejected icon in this group' : 'Tick the rejected icons you fixed first'); return; }
+      $btn.prop('disabled', true);
+      // The fixed drawing is the icon's current one in the Library.
+      var libReady = (SF.repoLib && SF.repoLib.icons && SF.repoLib.icons.length) || typeof SF.loadRepoLibraryIcons !== 'function' ? Promise.resolve() : Promise.resolve(SF.loadRepoLibraryIcons());
+      libReady.then(loadRepoIds).then(function () {
+        var lib = (SF.repoLib && SF.repoLib.icons) || [], icons = [], gone = [];
+        rows.forEach(function (r) {
+          var ic = lib.filter(function (i) { return i.symbolId === r.symbolId && i.sprite === r.sprite; })[0];
+          if (ic && ic.svgContent) icons.push({ id: r.ROWID, svg: ic.svgContent, drawing: uiFingerprint(ic) }); else gone.push(r.iconName);
+        });
+        if (!icons.length) throw new Error('These icons are not in the Library any more: ' + gone.join(', ') + '. Upload them again and request them as new icons.');
+        var note = window.prompt('What did you fix? The approvers see this note. (optional)', '');
+        if (note === null) return null; // cancelled
+        return api('POST', 'request-groups/' + encodeURIComponent(gid) + '/resubmit', { icons: icons, note: note }).then(function (res) {
+          SF.showToast((res.done || []).length + ' icon' + ((res.done || []).length === 1 ? '' : 's') + ' resubmitted to the Visual audit' + refusedText(res.refused) +
+            (gone.length ? ' · not in the Library any more: ' + gone.join(', ') : ''));
+          wf.pick = {};
+          if ((res.done || []).length) wf.follow = res.done.map(function (d) { return d.id; });
+          return Promise.all([loadRequests(), loadStatuses()]);
+        });
+      }).catch(fail).then(function () { $btn.prop('disabled', false); });
+    }
+  });
+
   // ── Pushed list: order + filters (kept while the page is open) ──────────────────────────────────────────────
   var DONE_DEFAULT = { sort: 'new', branch: '', rel: '', version: '', by: '', q: '' };
   function doneFilter() { return (wf.doneFilter = wf.doneFilter || $.extend({}, DONE_DEFAULT)); }
@@ -799,13 +1067,13 @@
   function groupTable(g, rows) {
     var cols, all = rows;
     if (g.key === 'done') rows = doneView(all);
-    if (g.key === 'visual') cols = [['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell], ['Approver', function (r) { return waitingFor(r) + mailTag(r); }], ['', actionCell]];
-    else if (g.key === 'ui') cols = [['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell],
+    if (g.key === 'visual') cols = [['', pickCell('visual')], ['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell], ['Approver', function (r) { return waitingFor(r) + mailTag(r); }], ['', actionCell]];
+    else if (g.key === 'ui') cols = [['', pickCell('ui')], ['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell],
       ['Visual audit', function (r) { return decidedBy(r.designerDecision, r.designerBy, 'designer'); }], ['Approver', function (r) { return waitingFor(r) + mailTag(r); }], ['', actionCell]];
     else if (g.key === 'ready') cols = [['<label class="vf-check" title="Select all icons of one branch"><input type="checkbox" id="wfBatchAll" aria-label="Select all"></label>', batchCheckCell],
       ['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell], ['', actionCell]];
     else if (g.key === 'done') cols = [['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell], ['Pushed by', function (r) { return esc(r.pushedBy || '—'); }], ['Pushed', pushedWhen], ['Version', statusPill]];
-    else cols = [['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell], ['Rejected by', function (r) {
+    else cols = [['', pickCell('rejected')], ['Icon', iconOnly], ['Branch', branchCell], ['Requested by', whoCell], ['Rejected by', function (r) {
       return r.designerDecision === 'rejected' ? decidedBy('rejected', r.designerBy, 'designer') : r.uiDecision === 'rejected' ? decidedBy('rejected', r.uiBy, 'ui') : '<span class="vf-msg">declined by an admin</span>';
     }]];
     return '<div class="vf-card">' +
@@ -814,14 +1082,23 @@
       (g.key === 'done' && all.length ? doneBarHtml(all, rows.length) : '') +
       (rows.length
         ? '<table class="vf-table vf-table-simple"><thead><tr>' + cols.map(function (c) { return '<th>' + c[0] + '</th>'; }).join('') + '</tr></thead><tbody>' +
-          rows.map(function (r) {
-            return '<tr class="vf-row' + (r.canReview || r.canPush ? ' vf-row-mine' : '') + (String(r.ROWID) === String(wf.openId) ? ' vf-row-open' : '') + '" data-vf-req="' + esc(r.ROWID) + '" title="Show or hide the details of this request">' +
-              cols.map(function (c, i) { return '<td' + (i === cols.length - 1 && !c[0] ? ' class="vf-cell-action"' : '') + '>' + c[1](r) + '</td>'; }).join('') + '</tr>';
+          // The Pushed list is sorted and filtered across groups, so it stays flat; every other tab is grouped.
+          (g.key === 'done' ? [{ rows: rows, flat: true }] : blocksOf(rows)).map(function (b, bi, list) {
+            // Accordion: a group is one row; clicking it shows its icons underneath (one group open at a time).
+            var open = b.flat || b.key === openGroupKey(g.key, list);
+            return (b.flat ? '' : groupHeadHtml(g.key, b, cols.length, open)) + (open ? b.rows : []).map(function (r) {
+              return '<tr class="vf-row' + (r.canReview || r.canPush ? ' vf-row-mine' : '') + (String(r.ROWID) === String(wf.openId) ? ' vf-row-open' : '') + '" data-vf-req="' + esc(r.ROWID) + '" title="Show or hide the details of this request">' +
+                cols.map(function (c, i) { return '<td' + (i === cols.length - 1 && !c[0] ? ' class="vf-cell-action"' : '') + '>' + c[1](r) + '</td>'; }).join('') + '</tr>';
+            }).join('');
           }).join('') + '</tbody></table>'
         : '<div class="vf-empty">' + (all.length ? 'No pushed icon matches these filters.' : 'Nothing in ' + esc(g.title) + ' right now.') + '</div>') +
       '</div>';
   }
-  function iconOnly(r) { return '<b class="vf-icon-name">' + esc(r.iconName) + '</b>'; }
+  function iconOnly(r) {
+    var g = wf.reqTab === 'done' ? groupOfReq(r) : null; // the flat Pushed list says which group an icon came from
+    return '<b class="vf-icon-name">' + esc(r.iconName) + '</b>' + (g && g.name ? '<div class="vf-sub" title="Requested in this group">' + esc(g.name) + '</div>' : '') +
+      (Number(r.round) > 0 ? ' <span class="vf-pill-tag" title="Fixed and resubmitted ' + Number(r.round) + ' time' + (Number(r.round) === 1 ? '' : 's') + '">resubmitted</span>' : '');
+  }
 
   function renderRequestsList() {
     detailHome(); // the list below is redrawn: keep the detail element
@@ -845,6 +1122,7 @@
       groupTable(cur.g, cur.rows));
     placeDetail();
     if ($('#wfBatchBar').length) { updateBatchBar(); checkNpmLogin(); } // the bar's Push button needs the npm login state
+    updatePicks();
     if (wf.flash) { // the request(s) that just moved here
       var flash = wf.flash; wf.flash = null;
       var $hit = $('#wfRequestsList tr.vf-row').filter(function () { return flash.indexOf(String($(this).data('vf-req'))) >= 0; }).addClass('vf-row-flash');
@@ -1274,12 +1552,17 @@
     });
     var all = batchable().filter(function (r) { return !stage || stageOf(r) === stage; });
     $('#wfBatchAll').prop('checked', n > 0 && n === all.length).prop('indeterminate', n > 0 && n < all.length);
+    $('#wfRequestsList [data-vf-gbatch]').each(function () {
+      var gid = String($(this).data('vf-gbatch')), mine = batchable().filter(function (r) { return String(r.groupId || '') === gid; });
+      var on = mine.filter(function (r) { return wf.batch[String(r.ROWID)]; }).length;
+      $(this).prop('checked', on > 0 && on === mine.length).prop('indeterminate', on > 0 && on < mine.length).prop('disabled', !!stage && mine.length > 0 && stageOf(mine[0]) !== stage);
+    });
     $('#wfBatchCount').text(n ? n + ' selected · ' + BRANCH_LABEL[stage].toLowerCase() : 'Tick the icons to push together');
     $('#wfBatchPushBtn').prop('disabled', !n || !ready)
       .text(n ? 'Push ' + n + ' selected · one commit, one npm version' : 'Push selected')
       .attr('title', !n ? 'Tick one or more icons first' : ready ? 'Adds the selected icons in one commit and publishes one npm version' : 'Log in to npm first');
   }
-  $(document).on('click', '.vf-check', function (e) { e.stopPropagation(); }); // ticking a row does not open it
+  $(document).on('click', '.vf-check, .vf-group-row', function (e) { e.stopPropagation(); }); // ticking a row does not open it
   $(document).on('change', '[data-vf-batch]', function () {
     wf.batch = wf.batch || {};
     var id = String($(this).data('vf-batch')), rows = batchRows();

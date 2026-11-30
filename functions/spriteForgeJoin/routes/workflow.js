@@ -32,6 +32,12 @@
  *                                         on the admin's machine; run as  curl -fsSL '<url>' | bash
  *   POST   /api/release/helper-report?code=… → { text }  what the setup command printed (sent by the script itself)
  *   GET    /api/release/helper-report?code=… → { found, at, text }  shown in the setup dialog on "Check again"
+ *   POST   /api/request-groups              → { name?, note, targetSprite, icons: [{ symbolId, sprite, iconName, svg, stage, … }] }  several icons
+ *                                             requested together = one group (one per branch, 25 icons at most each); one message per group
+ *   POST   /api/request-groups/:id/review   → { decisions: [{ id, decision: approve|reject, note }] }  one summary message, not one per icon
+ *   POST   /api/request-groups/:id/resubmit → { icons: [{ id, svg, drawing }], note }  rejected icons go back into the audit   [requester, admin]
+ *   POST   /api/request-groups/:id/withdraw → { ids? }  icons still in audit are taken back                                      [requester, admin]
+ *   POST   /api/request-groups/:id/remind   → one message again to the approvers the group waits for                             [admin]
  *   POST   /api/activity/track          → { type: "npm_login", ok, npmUser, machine, error? }  the page reports an npm login (Activity Log)
  *   GET    /api/release/republish       → { branches: { <branch>: [commitSha] } }  the re-publishes admins asked for; polled by
  *                                         scripts/npm-publisher.js (same x-release-token), which answers through /release/published
@@ -73,7 +79,7 @@
 const express = require("express");
 const store = require("../lib/store");
 const orgUsers = require("../lib/org-users");
-const { sendMail, approvalMail, releaseMail, statusMail } = require("../lib/mailer");
+const { sendMail, approvalMail, releaseMail, statusMail, groupMail } = require("../lib/mailer");
 const cliq = require("../lib/cliq");
 const merge = require("../lib/sprite-merge");
 const crypto = require("crypto");
@@ -119,7 +125,7 @@ function parseApprover(v) {
 function createWorkflowRouter({ requireSession, repos }) {
     const router = express.Router();
     // Mounted at /api, so gate only our own paths (other /api routes stay as they were).
-    router.use(["/me", "/user-settings", "/users", "/share-users", "/org-users", "/members", "/roles", "/mail", "/icon-status", "/icon-categories", "/requests", "/activity-log"], requireSession);
+    router.use(["/me", "/user-settings", "/users", "/share-users", "/org-users", "/members", "/roles", "/mail", "/icon-status", "/icon-categories", "/requests", "/request-groups", "/activity-log"], requireSession);
 
     const me = (req) => req.auth.session.user;
     // Who is acting: the signed-in user of a session route, or the { email, name, role } the Cliq bot sent.
@@ -231,8 +237,13 @@ function createWorkflowRouter({ requireSession, repos }) {
         }
     }
 
+    // What an admin is told (mail + Cliq) just for being an admin: a rejection, a request that is ready to push, and
+    // the npm publish result (sent by /release/published). Routine progress — a new request, an approval, a push —
+    // is not sent to admins; an admin who is the approver of an audit still gets that audit's "approval needed" message.
+    const ADMIN_EVENTS = new Set(["designer_rejected", "ui_rejected", "admin_rejected", "declined", "deleted"]);
+
     /**
-     * Tell the requester and every admin about a status change, by mail and by the Cliq bot.
+     * Tell the requester and (for the events in ADMIN_EVENTS, and "ready") the admins about a status change, by mail and by the Cliq bot.
      * event: requested | designer_approved | designer_rejected | ui_rejected | ready | pushed | declined
      * o: { actor: { email, name }, note?, members?, skip?: emails already told (the approvers of this step), alreadyThere? }
      * The person who acted is not told about their own action. "ready" is the exception: every admin gets the push
@@ -257,7 +268,7 @@ function createWorkflowRouter({ requireSession, repos }) {
                 if (requester && requester !== actor && !admins.includes(requester)) jobs.push(status(requester, true));
             } else {
                 if (requester && requester !== actor && !skip.has(requester)) jobs.push(status(requester, true));
-                for (const a of admins) if (a !== actor && a !== requester && !skip.has(a)) jobs.push(status(a, false));
+                if (ADMIN_EVENTS.has(event)) for (const a of admins) if (a !== actor && a !== requester && !skip.has(a)) jobs.push(status(a, false));
             }
             const results = await Promise.all(jobs);
             const failed = channel(results, "mail").failed.map((x) => "mail to " + x.to + " (" + x.error + ")")
@@ -280,12 +291,13 @@ function createWorkflowRouter({ requireSession, repos }) {
 
     // drawing: fingerprint of the UI library drawing that was pushed ("" for any other change), so the Library
     // can tell a pushed icon from one whose drawing changed in the UI library afterwards.
-    async function setIconStatus(db, symbolId, sprite, status, who, drawing) {
-        const rows = await db.all("icon_status");
+    // rows: the icon_status list when the caller already read it (kept in step here), so a group reads it once.
+    async function setIconStatus(db, symbolId, sprite, status, who, drawing, rows) {
+        rows = rows || await db.all("icon_status");
         const row = rows.find((r) => r.symbolId === symbolId && r.sprite === sprite);
         const fields = { symbolId, sprite, status, drawing: str(drawing, 80), updatedBy: actorOf(who).email || "" };
-        if (row) await db.update("icon_status", row.ROWID, fields);
-        else await db.insert("icon_status", fields);
+        if (row) { await db.update("icon_status", row.ROWID, fields); Object.assign(row, fields); }
+        else { const saved = await db.insert("icon_status", fields); if (saved) rows.push(saved); }
     }
 
     const wrap = (fn) => async (req, res) => {
@@ -304,14 +316,71 @@ function createWorkflowRouter({ requireSession, repos }) {
         return r;
     };
 
-    /** Approve / reject one audit. Returns { request, slot, uiMail }. */
-    async function reviewRequest(req, db, actor, id, decision, note) {
-        const r = await findRequest(db, id);
+    /**
+     * Create ONE request: checks the icon and its stage, records it and sets the icon's status. No messages are sent.
+     * ctx (a group creates many): { requests, statuses } lists read once and kept in step here, groupId,
+     * notifiedDesigners. Returns the saved request; throws fail(status, message) when a rule says no.
+     */
+    async function createRequest(req, db, b, ctx) {
+        ctx = ctx || {};
+        const symbolId = str(b.symbolId, 200).trim();
+        const sprite = str(b.sprite || "crmutil_icons", 100);
+        const targetSprite = String(b.targetSprite || "");
+        if (!symbolId) throw fail(400, "symbolId required");
+        if (!TARGET_SPRITES.includes(targetSprite)) throw fail(400, "targetSprite must be crmutil_icons or svg_cssicons");
+        const svg = String(b.svg == null ? "" : b.svg);
+        if (!svg) throw fail(400, "svg required");
+        const packed = packSvg(svg);
+        if (!packed) throw fail(400, `This icon's SVG is too large to store in a request (${svg.length} characters, ${SVG_INLINE} after compression is the limit). Simplify the icon first.`);
+
+        const stage = b.stage === "master" ? "master" : "mock";
+
+        const all = ctx.requests || await db.all("icon_requests");
+        const sameIcon = all.filter((r) => r.symbolId === symbolId && r.sprite === sprite);
+        const open = sameIcon.find((r) => OPEN.includes(r.status));
+        if (open) {
+            throw Object.assign(fail(409, `An open ${stageOf(open)} request already exists for this icon (${open.status === "approved" ? "audits passed, waiting for the push" : "in audit"})`), { request: open });
+        }
+        // The Library compares the icon with the mock/master sprites (inMock / inMaster); the stored status covers the rest.
+        const rows = ctx.statuses || await db.all("icon_status");
+        const row = rows.find((r) => r.symbolId === symbolId && r.sprite === sprite);
+        const current = (row && row.status) || "unverified";
+        // Requests from before the two stages have no stage: their push went to REPO_BRANCH, which is the mock branch now.
+        const pushedToMaster = sameIcon.some((r) => r.status === "pushed" && stageOf(r) === "master");
+        const onMaster = b.inMaster === true || (current === "master_verified" && pushedToMaster);
+        const onMock = b.inMock === true || current === "mock_verified" || current === "master_verified";
+        if (onMaster) throw fail(409, "This icon is already master verified");
+        if (stage === "mock" && onMock) throw fail(409, "This icon is already on the mock branch — request the push to master instead");
+        if (stage === "master" && !onMock) throw fail(409, "Only a mock verified icon can be requested for master — get it audited and pushed to mock first");
+
+        const saved = await db.insert("icon_requests", {
+            symbolId, sprite, iconName: str(b.iconName || symbolId, 200), ...packed,
+            targetSprite, note: str(b.note, 1000), stage,
+            requestedBy: me(req).email || "", requestedByName: me(req).name || "",
+            drawing: str(b.drawing, 80), // fingerprint of the UI library drawing (set by the Library), recorded at the push
+            status: "pending", assignedDesigner: "", assignedUI: "",
+            designerDecision: "", uiDecision: "", designerBy: "", uiBy: "", notifiedDesigners: ctx.notifiedDesigners || "", notifiedUI: "", pushCommitSha: "",
+            groupId: ctx.groupId || "" // the group it was requested in ("" for a single request made before groups)
+        });
+        all.push(saved);
+        await setIconStatus(db, symbolId, sprite, stage === "master" ? "master_requested" : "requested", req, "", rows);
+        await logEvent(db, saved.ROWID, req, stage === "master" ? "requested_master" : "requested", b.note);
+        return saved;
+    }
+
+    /**
+     * Approve / reject one audit. Returns { request, slot, uiMail, value, toUI, ready }.
+     * o (a group reviews many): { silent: no messages for this icon (the group sends one), members, request, statuses:
+     * lists / the record already read, uiPool: the UI approvers' mails to record when it moves to the UI audit }.
+     */
+    async function reviewRequest(req, db, actor, id, decision, note, o) {
+        o = o || {};
+        const r = o.request || await findRequest(db, id);
         if (r.status !== "pending") throw fail(409, "Request is no longer pending" + (r.status === "rejected" ? " (it was rejected)" : r.status === "approved" ? " (both audits are approved)" : ""));
         if (!["approve", "reject"].includes(decision)) throw fail(400, "decision must be approve or reject");
         if (decision === "reject" && !str(note).trim()) throw fail(400, "A note is required to reject: say what has to change");
 
-        const members = await db.all("members");
+        const members = o.members || await db.all("members");
         const slot = reviewSlot(members, norm(actor.email), r, actor.role === "admin");
         if (!slot) {
             const mine = members.find((x) => norm(x.userEmail) === norm(actor.email));
@@ -332,6 +401,8 @@ function createWorkflowRouter({ requireSession, repos }) {
         const merged = { ...r, ...fields };
         if (value === "rejected") fields.status = "rejected";
         else if (merged.designerDecision === "approved" && merged.uiDecision === "approved") fields.status = "approved";
+        const toUI = asDesigner && value === "approved" && fields.status !== "approved"; // the UI audit is next
+        if (toUI && o.silent && o.uiPool !== undefined) fields.notifiedUI = o.uiPool;
 
         const saved = await db.update("icon_requests", r.ROWID, fields);
         await logEvent(db, r.ROWID, actor, `${slot}_${value}`, note);
@@ -339,7 +410,7 @@ function createWorkflowRouter({ requireSession, repos }) {
 
         // Step 2: the Visual audit approved, so now the UI audit approvers are notified (or the one assigned to the UI review).
         let uiMail = null, told = [];
-        if (asDesigner && value === "approved" && fields.status !== "approved") {
+        if (toUI && !o.silent) {
             const scope = r.assignedUI ? members.filter((m) => norm(m.userEmail) === norm(r.assignedUI)) : members;
             const out = await mailApprovers(req, db, now, "ui", scope, actor);
             uiMail = { sent: out.sent.length, failed: out.failed.length, local: out.sent.some((x) => x.dev), error: (out.failed[0] || {}).error || "", pool: out.pool.length,
@@ -348,10 +419,10 @@ function createWorkflowRouter({ requireSession, repos }) {
             await db.update("icon_requests", r.ROWID, { notifiedUI: told.join(","), mailStatus: mailState([out]) });
         }
         // Both audits passed: the icon keeps its requested status until an admin pushes it.
-        if (fields.status === "rejected") await setIconStatus(db, r.symbolId, r.sprite, startStatus(r), actor);
+        if (fields.status === "rejected") await setIconStatus(db, r.symbolId, r.sprite, startStatus(r), actor, "", o.statuses);
         // The requester and the admins follow every step; once both audits passed only the admins get the push card.
-        await notify(req, db, fields.status === "approved" ? "ready" : `${slot}_${value}`, now, { actor, note, members, skip: told });
-        return { request: saved || now, slot, uiMail };
+        if (!o.silent) await notify(req, db, fields.status === "approved" ? "ready" : `${slot}_${value}`, now, { actor, note, members, skip: told });
+        return { request: saved || now, slot, uiMail, value, toUI, ready: fields.status === "approved" };
     }
 
     /** Record that an approved request was pushed (the sprite is already committed). Returns the saved request. */
@@ -997,49 +1068,125 @@ function createWorkflowRouter({ requireSession, repos }) {
         res.status(404).json({ success: false, message: `No route for ${req.method} ${req.originalUrl}` });
     });
 
+    // ── request groups ─────────────────────────────────────────────────────────────────────────────────────────
+    // The icons a person requests together are one group (collection `request_groups`). Every icon keeps its own
+    // `icon_requests` record with `groupId`, so its status, timeline, push and npm version work as for a single
+    // request; the group only decides how they are listed and that ONE message goes out instead of one per icon.
+    const GROUP_MAX = 25; // icons per group: each icon costs several store calls and the function has a time limit
+    const groupName = (g) => String((g && g.name) || "").trim();
+    const groupLabel = (g, n) => groupName(g) ? `"${groupName(g)}"` : `the group of ${n} icon${n === 1 ? "" : "s"}`;
+    const findGroup = async (db, id) => {
+        const g = (await db.all("request_groups")).find((x) => String(x.ROWID) === String(id));
+        if (!g) throw fail(404, "Request group not found");
+        return g;
+    };
+    const inGroup = (requests, gid) => requests.filter((r) => String(r.groupId || "") === String(gid));
+    const poolOf = (members, type, requester) => members.filter((m) => !isExpired(m) && approverOf(m) === type && !isOwnRequest({ requestedBy: requester }, m.userEmail));
+
+    /**
+     * One message about a group to several people, by mail and by the Cliq bot. msg: { title, intro, tone?, icons:
+     * [{ name, note? }], approveAll?: "designer" | "ui" } — approveAll adds the bot's "Approve all" button for that audit.
+     * first: one request of the group (its preview and its link open the group in the app). Never throws.
+     */
+    async function tellGroup(req, group, first, to, msg) {
+        try {
+            const list = [...new Set((to || []).map(norm).filter(Boolean))];
+            return await Promise.all(list.map((email) => tell(req, email, groupMail(req, { group, first, ...msg }), cliq.groupCard(req, { group, first, ...msg }))));
+        } catch (err) {
+            console.error("[workflow] group message", err.message);
+            return [];
+        }
+    }
+    const groupSent = (results) => {
+        const mail = channel(results, "mail"), bot = channel(results, "cliq");
+        return { sent: mail.sent.length, failed: mail.failed.length, error: (mail.failed[0] || {}).error || "", local: mail.sent.some((x) => x.dev),
+            cliq: bot.sent.filter((x) => !x.dev).length, cliqFailed: bot.failed.length, cliqError: (bot.failed[0] || {}).error || "" };
+    };
+    /**
+     * Write to a request's timeline who ONE group message went to and what failed, per channel — the same record the
+     * single-icon messages leave, so "nobody got the mail / the Cliq card" can be read on the request. Never throws.
+     */
+    async function logGroupSend(db, requestId, who, what, to, results) {
+        try {
+            const mail = channel(results, "mail"), bot = channel(results, "cliq");
+            const part = (name, c) => `${name} sent to ${c.sent.length ? c.sent.map((x) => x.to + (x.dev ? " (logged only)" : x.via === "cliq-direct" ? " (direct message)" : "")).join(", ") : "nobody"}` +
+                (c.failed.length ? `; ${name} FAILED: ${listFailed(c.failed)}` : "");
+            const note = !to.length ? `${what}: nobody to notify (no other person on that list)` : `${what} (${to.length}): ${part("mail", mail)} · ${part("Cliq", bot)}`;
+            const bad = (mail.failed.length && !mail.sent.length) || (bot.failed.length && !bot.sent.length);
+            await logEvent(db, requestId, who, !to.length ? "notify_failed" : bad ? "mail_failed" : "mail_sent", note.slice(0, 500));
+        } catch (err) {
+            console.error("[workflow] group message record", err.message);
+        }
+    }
+
+    /**
+     * Apply several review decisions of ONE group and send one message per audience (not one per icon).
+     * decisions: [{ id, decision: "approve" | "reject", note }]. Returns { done: [...], refused: [{ id, name, message }] }.
+     */
+    async function reviewGroup(req, db, actor, group, decisions) {
+        const [requests, members, statuses] = await Promise.all([db.all("icon_requests"), db.all("members"), db.all("icon_status")]);
+        const mine = inGroup(requests, group.ROWID);
+        const uiPool = poolOf(members, "ui", group.requestedBy);
+        const done = [], refused = [];
+        for (const d of decisions.slice(0, GROUP_MAX * 2)) {
+            const r = mine.find((x) => String(x.ROWID) === String(d.id));
+            if (!r) { refused.push({ id: String(d.id), name: String(d.id), message: "This icon is not part of the group" }); continue; }
+            try {
+                const out = await reviewRequest(req, db, actor, r.ROWID, String(d.decision || ""), d.note,
+                    { silent: true, members, request: r, statuses, uiPool: uiPool.map((m) => m.userEmail).join(",") });
+                Object.assign(r, out.request);
+                done.push({ id: String(r.ROWID), name: r.iconName, slot: out.slot, value: out.value, toUI: out.toUI, ready: out.ready, note: str(d.note, 500).trim() });
+            } catch (e) {
+                if (!e.status) throw e;
+                refused.push({ id: String(r.ROWID), name: r.iconName, message: e.message });
+            }
+        }
+        if (!done.length) return { done, refused };
+
+        const total = mine.length, label = groupLabel(group, total), by = actor.name || actor.email || "";
+        const req1 = (list) => mine.find((x) => String(x.ROWID) === list[0].id) || mine[0];
+        const names = (list) => list.map((x) => ({ name: x.name, note: x.note }));
+        const audit = done[0].slot === "ui" ? "UI audit" : "Visual audit";
+        const toUI = done.filter((x) => x.toUI), ready = done.filter((x) => x.ready);
+        const approved = done.filter((x) => x.value === "approved"), rejected = done.filter((x) => x.value === "rejected");
+        const told = new Set([norm(actor.email)]);
+        // 1. the next audit: the UI approvers, for the icons that passed the Visual audit
+        if (toUI.length) {
+            const to = uiPool.map((m) => norm(m.userEmail)).filter((e) => !told.has(e));
+            const sentUI = await tellGroup(req, group, req1(toUI), to, { title: "Icon approval needed — UI audit", approveAll: "ui", icons: names(toUI),
+                intro: `${toUI.length} icon${toUI.length === 1 ? "" : "s"} of ${label} passed the Visual audit and ${toUI.length === 1 ? "is" : "are"} waiting for your UI audit approval.` });
+            await logGroupSend(db, req1(toUI).ROWID, actor, `UI audit approvers told once for ${toUI.length} icons of the group`, to, sentUI);
+            to.forEach((e) => told.add(e));
+        }
+        // 2. both audits passed: the admins push
+        const admins = adminEmails(members);
+        if (ready.length) {
+            const branch = stageOf(group) === "master" ? "master" : "mock";
+            const sentPush = await tellGroup(req, group, req1(ready), admins, { title: `Ready to push to ${branch}`, tone: "ok", icons: names(ready),
+                intro: `${ready.length} icon${ready.length === 1 ? "" : "s"} of ${label} passed both audits. Open Icon Requests → Ready to push, tick them and push them in one commit.` });
+            await logGroupSend(db, req1(ready).ROWID, actor, `Admins told once that ${ready.length} icons of the group are ready to push`, admins, sentPush);
+            admins.forEach((e) => told.add(e));
+        }
+        // 3. the requester and the admins: what was decided
+        const summary = { title: `${audit}: ${approved.length} approved, ${rejected.length} rejected`, tone: rejected.length ? "bad" : "ok",
+            icons: names(rejected).map((x) => ({ name: x.name, note: "rejected: " + x.note })).concat(approved.map((x) => ({ name: x.name, note: "approved" }))),
+            intro: `${by || "An approver"} reviewed ${done.length} icon${done.length === 1 ? "" : "s"} of ${label} in the ${audit}.` +
+                (rejected.length ? ` ${rejected.length} ${rejected.length === 1 ? "was" : "were"} rejected: fix ${rejected.length === 1 ? "it" : "them"} in the Library, then use "Fix and resubmit" on the group.` : "") };
+        const audience = [norm(group.requestedBy)].concat(rejected.length ? admins : []).filter((e) => e && !told.has(e)); // admins: only a rejection
+        const sentSum = await tellGroup(req, group, req1(rejected.length ? rejected : done), audience, summary);
+        await logGroupSend(db, req1(rejected.length ? rejected : done).ROWID, actor, `${rejected.length ? "Requester and admins" : "Requester"} told the ${audit} result of the group`, audience, sentSum);
+        return { done, refused };
+    }
+
     // ── requests ────────────────────────────────────────────────────────────
     router.post("/requests", requireRole(), wrap(async (req, res) => {
-        const b = req.body || {};
-        const symbolId = str(b.symbolId, 200).trim();
-        const sprite = str(b.sprite || "crmutil_icons", 100);
-        const targetSprite = String(b.targetSprite || "");
-        if (!symbolId) return res.status(400).json({ success: false, message: "symbolId required" });
-        if (!TARGET_SPRITES.includes(targetSprite)) return res.status(400).json({ success: false, message: "targetSprite must be crmutil_icons or svg_cssicons" });
-        const svg = String(b.svg == null ? "" : b.svg);
-        if (!svg) return res.status(400).json({ success: false, message: "svg required" });
-        const packed = packSvg(svg);
-        if (!packed) return res.status(400).json({ success: false, message: `This icon's SVG is too large to store in a request (${svg.length} characters, ${SVG_INLINE} after compression is the limit). Simplify the icon first.` });
-
-        const stage = b.stage === "master" ? "master" : "mock";
-
-        const db = store.forRequest(req);
-        const sameIcon = (await db.all("icon_requests")).filter((r) => r.symbolId === symbolId && r.sprite === sprite);
-        const open = sameIcon.find((r) => OPEN.includes(r.status));
-        if (open) {
-            return res.status(409).json({ success: false, request: open,
-                message: `An open ${stageOf(open)} request already exists for this icon (${open.status === "approved" ? "audits passed, waiting for the push" : "in audit"})` });
+        const b = req.body || {}, db = store.forRequest(req);
+        let saved;
+        try { saved = await createRequest(req, db, b); }
+        catch (e) { // "already requested" also returns that request, as before
+            if (e.request) return res.status(409).json({ success: false, request: e.request, message: e.message });
+            throw e;
         }
-        // The Library compares the icon with the mock/master sprites (inMock / inMaster); the stored status covers the rest.
-        const row = (await db.all("icon_status")).find((r) => r.symbolId === symbolId && r.sprite === sprite);
-        const current = (row && row.status) || "unverified";
-        // Requests from before the two stages have no stage: their push went to REPO_BRANCH, which is the mock branch now.
-        const pushedToMaster = sameIcon.some((r) => r.status === "pushed" && stageOf(r) === "master");
-        const onMaster = b.inMaster === true || (current === "master_verified" && pushedToMaster);
-        const onMock = b.inMock === true || current === "mock_verified" || current === "master_verified";
-        if (onMaster) return res.status(409).json({ success: false, message: "This icon is already master verified" });
-        if (stage === "mock" && onMock) return res.status(409).json({ success: false, message: "This icon is already on the mock branch — request the push to master instead" });
-        if (stage === "master" && !onMock) return res.status(409).json({ success: false, message: "Only a mock verified icon can be requested for master — get it audited and pushed to mock first" });
-
-        const saved = await db.insert("icon_requests", {
-            symbolId, sprite, iconName: str(b.iconName || symbolId, 200), ...packed,
-            targetSprite, note: str(b.note, 1000), stage,
-            requestedBy: me(req).email || "", requestedByName: me(req).name || "",
-            drawing: str(b.drawing, 80), // fingerprint of the UI library drawing (set by the Library), recorded at the push
-            status: "pending", assignedDesigner: "", assignedUI: "",
-            designerDecision: "", uiDecision: "", designerBy: "", uiBy: "", notifiedDesigners: "", notifiedUI: "", pushCommitSha: ""
-        });
-        await setIconStatus(db, symbolId, sprite, stage === "master" ? "master_requested" : "requested", req);
-        await logEvent(db, saved.ROWID, req, stage === "master" ? "requested_master" : "requested", b.note);
 
         // Step 1: submitting notifies the Visual audit approvers only, by mail and by the Cliq bot (a delivery
         // problem never blocks the request). The UI audit approvers follow after a Visual approver approves (see /review).
@@ -1064,8 +1211,12 @@ function createWorkflowRouter({ requireSession, repos }) {
         let list = await db.all("icon_requests");
         const members = await db.all("members");
         if (req.role !== "admin") list = list.filter((r) => norm(r.requestedBy) === mine || reviewSlot(members, mine, r, req.role === "admin"));
+        // The groups of the listed requests: heading of each block on the Requests page.
+        const used = new Set(list.map((r) => String(r.groupId || "")).filter(Boolean));
+        const groups = used.size ? (await db.all("request_groups")).filter((g) => used.has(String(g.ROWID)))
+            .map((g) => ({ id: String(g.ROWID), name: groupName(g), note: g.note || "", stage: g.stage || "mock", requestedBy: g.requestedBy || "", requestedByName: g.requestedByName || "", at: g.at || "" })) : [];
         // The svg snapshot is only needed on the detail view. canReview / canPush say what this person may do on each row.
-        res.json({ success: true, role: req.role, requests: list.map(({ svg, svgz, ...rest }) => {
+        res.json({ success: true, role: req.role, me: mine, groups, requests: list.map(({ svg, svgz, ...rest }) => {
             const slot = reviewSlot(members, mine, rest, req.role === "admin");
             return { ...rest, canReview: rest.status === "pending" && slot && !slotDecision(rest, slot) ? slot : "",
                 canPush: rest.status === "approved" && canPush(req, rest) ? stageOf(rest) : "" };
@@ -1194,6 +1345,175 @@ function createWorkflowRouter({ requireSession, repos }) {
         res.json({ success: true });
     }));
 
+    // ── request groups: several icons requested, reviewed, resubmitted and withdrawn together ───────────────────
+    router.post("/request-groups", requireRole(), wrap(async (req, res) => {
+        const b = req.body || {};
+        const icons = (Array.isArray(b.icons) ? b.icons : []).filter((x) => x && x.symbolId);
+        if (!icons.length) throw fail(400, "Pick at least one icon to request");
+        if (icons.length > GROUP_MAX * 8) throw fail(400, `At most ${GROUP_MAX * 8} icons in one submit`);
+        const db = store.forRequest(req), actor = actorOf(req);
+        const [requests, statuses, members] = await Promise.all([db.all("icon_requests"), db.all("icon_status"), db.all("members")]);
+        const designers = poolOf(members, "designer", me(req).email);
+        const pool = designers.map((m) => m.userEmail).join(",");
+
+        // One group per branch (mock / master), at most GROUP_MAX icons each: a bigger selection becomes several groups.
+        const made = [], refused = [];
+        for (const stage of ["mock", "master"]) {
+            const part = icons.filter((x) => (x.stage === "master" ? "master" : "mock") === stage);
+            for (let i = 0; i < part.length; i += GROUP_MAX) {
+                const chunk = part.slice(i, i + GROUP_MAX);
+                const group = await db.insert("request_groups", { name: str(b.name, 80).trim(), note: str(b.note, 1000), stage,
+                    targetSprite: TARGET_SPRITES.includes(String(b.targetSprite)) ? String(b.targetSprite) : "",
+                    requestedBy: me(req).email || "", requestedByName: me(req).name || "", at: new Date().toISOString() });
+                const list = [];
+                for (const ic of chunk) {
+                    try {
+                        list.push(await createRequest(req, db, { ...ic, stage, note: b.note, targetSprite: ic.targetSprite || b.targetSprite },
+                            { requests, statuses, groupId: String(group.ROWID), notifiedDesigners: pool }));
+                    } catch (e) {
+                        if (!e.status) throw e;
+                        refused.push({ name: str(ic.iconName || ic.symbolId, 200), message: e.message });
+                    }
+                }
+                if (list.length) made.push({ group, list }); else await db.remove("request_groups", group.ROWID).catch(() => {});
+            }
+        }
+
+        // One message per group. A group of one icon uses the single-icon messages, as before.
+        const sent = [];
+        for (const { group, list } of made) {
+            if (list.length === 1) {
+                const d = await mailApprovers(req, db, list[0], "designer", members);
+                await db.update("icon_requests", list[0].ROWID, { mailStatus: mailState([d]) });
+                await notify(req, db, "requested", list[0], { actor, members, skip: d.pool.map((x) => x.userEmail) });
+                sent.push({ sent: d.sent.length, failed: d.failed.length, error: (d.failed[0] || {}).error || "", local: d.sent.some((x) => x.dev),
+                    cliq: d.cliq.sent.filter((x) => !x.dev).length, cliqFailed: d.cliq.failed.length, cliqError: (d.cliq.failed[0] || {}).error || "" });
+                continue;
+            }
+            const label = groupLabel(group, list.length), icons2 = list.map((r) => ({ name: r.iconName }));
+            const who = me(req).name || me(req).email;
+            const out = await tellGroup(req, group, list[0], designers.map((m) => m.userEmail), { title: "Icon approval needed — Visual audit", approveAll: "designer", icons: icons2,
+                intro: `${who} requested ${list.length} icons (${label}). They are waiting for your Visual audit approval. Approve all here, or open the group to reject single icons with a reason.` });
+            // Admins are not told about a new group (only rejections, ready to push and npm results reach them as admins).
+            sent.push(groupSent(out));
+            await logGroupSend(db, list[0].ROWID, req, `Visual audit approvers told once for the group of ${list.length} icons`, designers.map((m) => m.userEmail), out);
+        }
+        const selfOnly = !designers.length && members.some((m) => !isExpired(m) && approverOf(m) === "designer" && norm(m.userEmail) === norm(me(req).email));
+        res.json({ success: true, created: made.reduce((n, x) => n + x.list.length, 0), refused, selfOnly,
+            groups: made.map((x) => ({ id: String(x.group.ROWID), name: groupName(x.group), stage: x.group.stage, count: x.list.length, firstRequest: String(x.list[0].ROWID) })),
+            // approvers: how many Visual audit approvers there are besides the requester (0 = nobody could be told)
+            notified: { approvers: designers.length, designer: sent.reduce((n, x) => n + x.sent, 0), failed: sent.reduce((n, x) => n + x.failed, 0), error: (sent.find((x) => x.error) || {}).error || "",
+                local: sent.some((x) => x.local), cliq: sent.reduce((n, x) => n + x.cliq, 0), cliqFailed: sent.reduce((n, x) => n + x.cliqFailed, 0), cliqError: (sent.find((x) => x.cliqError) || {}).cliqError || "" } });
+    }));
+
+    // Approve / reject several icons of a group in one go. decisions: [{ id, decision: approve|reject, note }].
+    router.post("/request-groups/:id/review", requireRole(), wrap(async (req, res) => {
+        const db = store.forRequest(req), group = await findGroup(db, req.params.id);
+        const decisions = (Array.isArray(req.body && req.body.decisions) ? req.body.decisions : []).filter((d) => d && d.id);
+        if (!decisions.length) throw fail(400, "Tick at least one icon");
+        const bad = decisions.find((d) => !["approve", "reject"].includes(String(d.decision)));
+        if (bad) throw fail(400, "decision must be approve or reject");
+        if (decisions.some((d) => d.decision === "reject" && !str(d.note).trim())) throw fail(400, "Every rejected icon needs a reason, so the requester knows what to change");
+        if (decisions.length === 1) { // one icon: the single-icon messages
+            const d = decisions[0];
+            const r = (await db.all("icon_requests")).find((x) => String(x.ROWID) === String(d.id));
+            if (!r || String(r.groupId || "") !== String(group.ROWID)) throw fail(404, "This icon is not part of the group");
+            const out = await reviewRequest(req, db, actorOf(req), r.ROWID, String(d.decision), d.note);
+            return res.json({ success: true, done: [{ id: String(r.ROWID), name: r.iconName, slot: out.slot, value: out.value, toUI: out.toUI, ready: out.ready }], refused: [] });
+        }
+        res.json({ success: true, ...(await reviewGroup(req, db, actorOf(req), group, decisions)) });
+    }));
+
+    // The requester (or an admin) sends rejected icons of a group back into the audit with their fixed drawing.
+    router.post("/request-groups/:id/resubmit", requireRole(), wrap(async (req, res) => {
+        const db = store.forRequest(req), group = await findGroup(db, req.params.id), actor = actorOf(req);
+        if (req.role !== "admin" && norm(group.requestedBy) !== norm(me(req).email)) throw fail(403, "Only the requester or an admin can resubmit icons of this group");
+        const icons = (Array.isArray(req.body && req.body.icons) ? req.body.icons : []).filter((x) => x && x.id).slice(0, GROUP_MAX);
+        if (!icons.length) throw fail(400, "Tick at least one rejected icon");
+        const [requests, statuses, members] = await Promise.all([db.all("icon_requests"), db.all("icon_status"), db.all("members")]);
+        const mine = inGroup(requests, group.ROWID), designers = poolOf(members, "designer", group.requestedBy);
+        const done = [], refused = [];
+        for (const ic of icons) {
+            const r = mine.find((x) => String(x.ROWID) === String(ic.id));
+            const no = (message) => refused.push({ id: String(ic.id), name: r ? r.iconName : String(ic.id), message });
+            if (!r) { no("This icon is not part of the group"); continue; }
+            if (r.status !== "rejected") { no("Only a rejected icon can be resubmitted"); continue; }
+            if (requests.some((x) => x !== r && x.symbolId === r.symbolId && x.sprite === r.sprite && OPEN.includes(x.status))) { no("Another open request exists for this icon"); continue; }
+            const svg = String(ic.svg == null ? "" : ic.svg), packed = svg ? packSvg(svg) : {};
+            if (svg && !packed) { no(`The fixed SVG is too large to store in a request (${svg.length} characters)`); continue; }
+            const fields = { ...packed, drawing: svg ? str(ic.drawing, 80) : r.drawing || "", status: "pending", round: (Number(r.round) || 0) + 1,
+                designerDecision: "", uiDecision: "", designerBy: "", uiBy: "", notifiedDesigners: designers.map((m) => m.userEmail).join(","), notifiedUI: "" };
+            await db.update("icon_requests", r.ROWID, fields);
+            Object.assign(r, fields);
+            await setIconStatus(db, r.symbolId, r.sprite, stageOf(r) === "master" ? "master_requested" : "requested", actor, "", statuses);
+            await logEvent(db, r.ROWID, actor, "resubmitted", str(req.body.note, 500));
+            done.push({ id: String(r.ROWID), name: r.iconName });
+        }
+        if (done.length) {
+            const first = mine.find((x) => String(x.ROWID) === done[0].id);
+            if (done.length === 1) await mailApprovers(req, db, first, "designer", members, actor);
+            else {
+                const toAgain = designers.map((m) => m.userEmail).filter((e) => norm(e) !== norm(actor.email));
+                const sentAgain = await tellGroup(req, group, first, toAgain, { title: "Icon approval needed — Visual audit (resubmitted)",
+                    approveAll: "designer", icons: done.map((x) => ({ name: x.name })),
+                    intro: `${done.length} rejected icons of ${groupLabel(group, mine.length)} were fixed and resubmitted. They are waiting for your Visual audit approval again.` });
+                await logGroupSend(db, first.ROWID, actor, `Visual audit approvers told once about ${done.length} resubmitted icons`, toAgain, sentAgain);
+            }
+        }
+        res.json({ success: true, done, refused });
+    }));
+
+    // The requester takes back icons of a group that are still waiting for an audit (ids; default: all of them).
+    router.post("/request-groups/:id/withdraw", requireRole(), wrap(async (req, res) => {
+        const db = store.forRequest(req), group = await findGroup(db, req.params.id), actor = actorOf(req);
+        if (req.role !== "admin" && norm(group.requestedBy) !== norm(me(req).email)) throw fail(403, "Only the requester or an admin can withdraw icons of this group");
+        const [requests, statuses, events, members] = await Promise.all([db.all("icon_requests"), db.all("icon_status"), db.all("request_events"), db.all("members")]);
+        const mine = inGroup(requests, group.ROWID);
+        const ids = Array.isArray(req.body && req.body.ids) && req.body.ids.length ? req.body.ids.map(String) : null;
+        const picked = mine.filter((r) => !ids || ids.includes(String(r.ROWID)));
+        const done = [], refused = [];
+        for (const r of picked) {
+            if (r.status !== "pending") { refused.push({ id: String(r.ROWID), name: r.iconName, message: "Only an icon that is still in audit can be withdrawn" }); continue; }
+            await db.insert("request_deletions", { requestId: String(r.ROWID), symbolId: r.symbolId, iconName: r.iconName, stage: stageOf(r), status: r.status,
+                requestedBy: r.requestedBy || "", deletedBy: actor.email, reason: "Withdrawn" + (norm(r.requestedBy) === norm(actor.email) ? " by the requester" : " by an admin"),
+                at: new Date().toISOString() }).catch((e) => console.warn("[workflow] deletion record", e.message));
+            await db.remove("icon_requests", r.ROWID);
+            const mineEvents = events.filter((e) => String(e.requestId) === String(r.ROWID));
+            for (let i = 0; i < mineEvents.length; i += 10) await Promise.all(mineEvents.slice(i, i + 10).map((e) => db.remove("request_events", e.ROWID).catch(() => {})));
+            requests.splice(requests.indexOf(r), 1);
+            if (!requests.some((x) => x.symbolId === r.symbolId && x.sprite === r.sprite && OPEN.includes(x.status))) await setIconStatus(db, r.symbolId, r.sprite, startStatus(r), actor, "", statuses);
+            done.push({ id: String(r.ROWID), name: r.iconName });
+        }
+        const left = inGroup(requests, group.ROWID).length;
+        if (!left) await db.remove("request_groups", group.ROWID).catch(() => {});
+        res.json({ success: true, done, refused, left });
+    }));
+
+    // Admin: one message again to the approvers of the audit a group is waiting in.
+    router.post("/request-groups/:id/remind", requireRole(["admin"]), wrap(async (req, res) => {
+        const db = store.forRequest(req), group = await findGroup(db, req.params.id);
+        const [requests, members] = await Promise.all([db.all("icon_requests"), db.all("members")]);
+        const pending = inGroup(requests, group.ROWID).filter((r) => r.status === "pending");
+        if (!pending.length) throw fail(409, "No icon of this group is waiting for an audit");
+        const total = inGroup(requests, group.ROWID).length, out = [];
+        for (const type of ["designer", "ui"]) {
+            const list = pending.filter((r) => (type === "designer" ? r.designerDecision !== "approved" : r.designerDecision === "approved" && !r.uiDecision));
+            if (!list.length) continue;
+            const pool = poolOf(members, type, group.requestedBy), audit = type === "ui" ? "UI audit" : "Visual audit";
+            if (list.length === 1) { // one icon: the single-icon message
+                const d = await mailApprovers(req, db, list[0], type, members, req);
+                out.push({ sent: d.sent.length, failed: d.failed.length, error: (d.failed[0] || {}).error || "", cliq: d.cliq.sent.filter((x) => !x.dev).length, cliqFailed: d.cliq.failed.length });
+                continue;
+            }
+            const results = await tellGroup(req, group, list[0], pool.map((m) => m.userEmail), { title: `Reminder: icon approval needed — ${audit}`, approveAll: type, icons: list.map((r) => ({ name: r.iconName })),
+                intro: `${list.length} icons of ${groupLabel(group, total)} are still waiting for your ${audit} approval.` });
+            out.push(groupSent(results));
+            await logGroupSend(db, list[0].ROWID, req, `Reminder to the ${audit} approvers for ${list.length} icons of the group`, pool.map((m) => m.userEmail), results);
+        }
+        res.json({ success: true, waiting: pending.length, sent: out.reduce((n, x) => n + x.sent, 0), failed: out.reduce((n, x) => n + x.failed, 0),
+            error: (out.find((x) => x.error) || {}).error || "", cliq: out.reduce((n, x) => n + x.cliq, 0), cliqFailed: out.reduce((n, x) => n + x.cliqFailed, 0) });
+    }));
+
     router.post("/requests/:id/push", requireRole(), wrap(async (req, res) => {
         const b = req.body || {};
         const request = await recordPush(req, store.forRequest(req), actorOf(req), req.params.id,
@@ -1284,7 +1604,18 @@ function createWorkflowRouter({ requireSession, repos }) {
         const db = store.forRequest(req);
         try {
             let message;
-            if (action === "approve" || action === "reject") {
+            if (/^g-/.test(id)) {
+                if (action !== "approve") return res.json({ ok: false, message: "Open the group in the tool to reject single icons with a reason." });
+                const group = await findGroup(db, id.slice(2));
+                const [requests, members] = await Promise.all([db.all("icon_requests"), db.all("members")]);
+                const mine = inGroup(requests, group.ROWID).filter((r) => r.status === "pending" && reviewSlot(members, email, r, actor.role === "admin") &&
+                    !slotDecision(r, reviewSlot(members, email, r, actor.role === "admin")));
+                if (!mine.length) return res.json({ ok: false, message: "No icon of this group is waiting for your approval any more." });
+                const out = await reviewGroup(req, db, actor, group, mine.map((r) => ({ id: r.ROWID, decision: "approve", note: b.note })));
+                const audit = out.done[0] && out.done[0].slot === "ui" ? "UI audit" : "Visual audit";
+                message = `Approved ${out.done.length} icon${out.done.length === 1 ? "" : "s"} of ${groupLabel(group, inGroup(requests, group.ROWID).length)} in the ${audit}.` +
+                    (out.refused.length ? ` ${out.refused.length} could not be approved: ${out.refused[0].message}` : "");
+            } else if (action === "approve" || action === "reject") {
                 const out = await reviewRequest(req, db, actor, id, action, b.note);
                 const r = out.request, audit = out.slot === "ui" ? "UI audit" : "Visual audit";
                 message = action === "reject" ? `Rejected "${r.iconName}" in the ${audit}. The requester and the admins are informed.`

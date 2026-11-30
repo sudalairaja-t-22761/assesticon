@@ -164,4 +164,46 @@ function statusMail(req, { request, info }) {
     return { subject, html, text };
 }
 
-module.exports = { sendMail, approvalMail, releaseMail, statusMail, requestLink };
+/**
+ * One mail about a GROUP of requested icons (several icons requested together), instead of one mail per icon.
+ * { group: { name, note, stage, requestedBy, requestedByName }, first: a request of the group (its link opens the group
+ *   in the app), title, intro, tone?: "ok" | "bad", icons: [{ name, note? }], approveAll?: the audit the reader approves }
+ */
+function groupMail(req, { group, first, title, intro, tone, icons, approveAll }) {
+    const link = first ? requestLink(req, first) : "";
+    const branch = group.stage === "master" ? "Master branch" : "Mock branch";
+    const by = group.requestedByName || group.requestedBy || "";
+    const name = String(group.name || "").trim();
+    const list = Array.isArray(icons) ? icons : [];
+    const color = tone === "bad" ? "#E3204F" : tone === "ok" ? "#12AA67" : "#2C83EC";
+    const subject = `${title}: ${name ? '"' + name + '"' : list.length + " icons"} (${branch.toLowerCase()})`;
+    const row = (k, v) => `<tr><td style="padding:6px 16px 6px 0;color:#6b7280;font-size:13px;white-space:nowrap">${k}</td><td style="padding:6px 0;font-size:14px;color:#111827">${v}</td></tr>`;
+    const shown = list.slice(0, 40);
+    const iconRows = shown.map((x) => `<tr><td style="padding:4px 14px 4px 0;font-size:14px;color:#111827">${esc(x.name)}</td>` +
+        `<td style="padding:4px 0;font-size:13px;color:${/^rejected/.test(String(x.note || "")) ? "#E3204F" : "#6b7280"}">${esc(x.note || "")}</td></tr>`).join("") +
+        (list.length > shown.length ? `<tr><td colspan="2" style="padding:4px 0;font-size:13px;color:#6b7280">+ ${list.length - shown.length} more</td></tr>` : "");
+    const html =
+        `<div style="background:#f3f4f6;padding:24px 12px;font-family:Segoe UI,Arial,sans-serif">` +
+        `<table role="presentation" align="center" width="100%" style="max-width:560px;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e5e7eb">` +
+        `<tr><td style="background:${color};padding:18px 24px;color:#ffffff;font-size:16px;font-weight:600">${esc(title)}</td></tr>` +
+        `<tr><td style="padding:24px">` +
+        `<p style="margin:0 0 18px;font-size:15px;color:#111827">${esc(intro)}</p>` +
+        `<table role="presentation" style="border-collapse:collapse;margin-bottom:14px">` +
+        (name ? row("Group", esc(name)) : "") + row("Requested by", esc(by)) + row("Move to", esc(branch)) + (group.note ? row("Note", esc(group.note)) : "") +
+        `</table>` +
+        `<p style="margin:0 0 6px;font-size:13px;color:#6b7280">Icons (${list.length})</p>` +
+        `<table role="presentation" style="border-collapse:collapse;margin-bottom:22px">${iconRows}</table>` +
+        (link
+            ? `<a href="${esc(link)}" style="display:inline-block;background:#2C83EC;color:#ffffff;text-decoration:none;padding:11px 22px;border-radius:6px;font-size:14px;font-weight:600">${approveAll ? "Review the group" : "Open the group"}</a>` +
+              `<p style="margin:16px 0 0;font-size:12px;color:#6b7280">Button not working? Open this link:<br><a href="${esc(link)}" style="color:#2C83EC;word-break:break-all">${esc(link)}</a></p>`
+            : `<p style="margin:0;font-size:14px;color:#111827">Open <b>Icon Requests</b> in the Icon Assets tool to see the group.</p>`) +
+        `</td></tr>` +
+        `<tr><td style="padding:14px 24px;background:#f9fafb;color:#9ca3af;font-size:12px">Icon Assets tool — one message for the whole group. The Cliq bot sends the same update.</td></tr>` +
+        `</table></div>`;
+    const text = `${title}\n\n${intro}\n\n` + (name ? `Group: ${name}\n` : "") + `Requested by: ${by}\nMove to: ${branch}\n` + (group.note ? `Note: ${group.note}\n` : "") +
+        `\nIcons (${list.length}):\n` + shown.map((x) => `- ${x.name}${x.note ? " — " + x.note : ""}`).join("\n") +
+        (list.length > shown.length ? `\n+ ${list.length - shown.length} more` : "") + (link ? `\n\nOpen the group: ${link}\n` : "\n");
+    return { subject, html, text };
+}
+
+module.exports = { sendMail, approvalMail, releaseMail, statusMail, requestLink, groupMail };

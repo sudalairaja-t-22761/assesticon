@@ -98,7 +98,7 @@ function timeOf(r) {
 
 // request_events action → what the feed shows. cat: request | review | push | publish | notify
 const REQUEST_ACTIONS = {
-    requested: ["request", "Requested (mock)"], requested_master: ["request", "Requested (master)"],
+    requested: ["request", "Requested (mock)"], requested_master: ["request", "Requested (master)"], resubmitted: ["request", "Resubmitted after a fix"],
     designer_approved: ["review", "Visual audit approved"], designer_rejected: ["review", "Visual audit rejected", false],
     ui_approved: ["review", "UI audit approved"], ui_rejected: ["review", "UI audit rejected", false],
     assigned: ["review", "Approver assigned"], admin_rejected: ["review", "Rejected by admin", false], admin_declined: ["review", "Declined by admin", false],
@@ -118,8 +118,9 @@ async function summary(req, opts) {
     const since = opts.days > 0 ? Date.now() - opts.days * 86400000 : 0;
     const db = store.forRequest(req);
     const read = (coll) => db.all(coll).catch((e) => { console.error(`[activity-log] ${coll}:`, e.message); return []; });
-    const [auth, tool, events, requests, deletions, members] = await Promise.all(
-        [AUTH, TOOL, "request_events", "icon_requests", "request_deletions", "members"].map(read));
+    const [auth, tool, events, requests, deletions, members, groups] = await Promise.all(
+        [AUTH, TOOL, "request_events", "icon_requests", "request_deletions", "members", "request_groups"].map(read));
+    const groupNameOf = new Map(groups.map((g) => [String(g.ROWID), String(g.name || "").trim()])); // icons requested together
     const inRange = (t) => t > 0 && (!since || t >= since);
     const nameOf = new Map();
     for (const m of members) if (m && m.userEmail) nameOf.set(String(m.userEmail).toLowerCase(), m.userName || m.name || "");
@@ -159,7 +160,8 @@ async function summary(req, opts) {
         const who = /@/.test(String(e.actor || "")) ? e.actor
             : (e.action === "npm_published" || e.action === "npm_publish_failed") && /@/.test(String(q.pushedBy || "")) ? q.pushedBy : "";
         add(t, def[0], def[1], who, e.note || "", def[2] === false ? false : (def[0] === "notify" || def[0] === "request" ? null : true),
-            { icon: q.iconName || "", stage: q.stage === "master" ? "master" : (q.iconName ? "mock" : ""), requestId: String(e.requestId || ""), actor: who ? "" : String(e.actor || "") });
+            { icon: q.iconName || "", stage: q.stage === "master" ? "master" : (q.iconName ? "mock" : ""), requestId: String(e.requestId || ""), actor: who ? "" : String(e.actor || ""),
+                group: q.groupId ? groupNameOf.get(String(q.groupId)) || "" : "" });
         const u = userOf(who);
         if (u) {
             if (def[0] === "request") u.requests++; else if (def[0] === "review") u.reviews++; else if (def[0] === "push") u.pushes++;
