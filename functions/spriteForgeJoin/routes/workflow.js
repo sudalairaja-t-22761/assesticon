@@ -34,6 +34,7 @@
  *   GET    /api/release/helper-report?code=… → { found, at, text }  shown in the setup dialog on "Check again"
  *   POST   /api/request-groups              → { name?, note, targetSprite, icons: [{ symbolId, sprite, iconName, svg, stage, … }] }  several icons
  *                                             requested together = one group (one per branch, 25 icons at most each); one message per group
+ *   GET    /api/request-groups/:id/icons    → { icons: [{ id, svg }] }  the drawings of a group, for the list previews
  *   POST   /api/request-groups/:id/review   → { decisions: [{ id, decision: approve|reject, note }] }  one summary message, not one per icon
  *   POST   /api/request-groups/:id/resubmit → { icons: [{ id, svg, drawing }], note }  rejected icons go back into the audit   [requester, admin]
  *   POST   /api/request-groups/:id/withdraw → { ids? }  icons still in audit are taken back                                      [requester, admin]
@@ -1404,6 +1405,15 @@ function createWorkflowRouter({ requireSession, repos }) {
             // approvers: how many Visual audit approvers there are besides the requester (0 = nobody could be told)
             notified: { approvers: designers.length, designer: sent.reduce((n, x) => n + x.sent, 0), failed: sent.reduce((n, x) => n + x.failed, 0), error: (sent.find((x) => x.error) || {}).error || "",
                 local: sent.some((x) => x.local), cliq: sent.reduce((n, x) => n + x.cliq, 0), cliqFailed: sent.reduce((n, x) => n + x.cliqFailed, 0), cliqError: (sent.find((x) => x.cliqError) || {}).cliqError || "" } });
+    }));
+
+    // The drawings of a group's icons, for the previews in the Requests list (the list carries no drawings: too heavy).
+    // Only the icons this person may see: an admin all, the requester their own, an approver the ones they review.
+    router.get("/request-groups/:id/icons", requireRole(), wrap(async (req, res) => {
+        const db = store.forRequest(req), mine = norm(me(req).email);
+        const [requests, members] = await Promise.all([db.all("icon_requests"), db.all("members")]);
+        const list = inGroup(requests, req.params.id).filter((r) => req.role === "admin" || norm(r.requestedBy) === mine || reviewSlot(members, mine, r, false));
+        res.json({ success: true, icons: list.map((r) => ({ id: String(r.ROWID), svg: readSvg(r) })) });
     }));
 
     // Approve / reject several icons of a group in one go. decisions: [{ id, decision: approve|reject, note }].

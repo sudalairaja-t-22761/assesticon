@@ -106,6 +106,8 @@
     // down into child elements that don't already declare their own fill.
     if (colorMode === 'stroke' && rootFill && rootFill.toLowerCase() === 'none') {
       innerContent = SF.pushFillNoneToChildren(innerContent);
+    } else if (colorMode === 'fill' && rootFill && rootFill.toLowerCase() === 'none') {
+      innerContent = SF.keepRootFillNone(innerContent); // a fill icon exported with fill="none" on its root
     }
 
     var baseName = SF.cleanFileName(fileName);
@@ -277,6 +279,8 @@
       // For stroke-mode icons, push fill="none" into children that lack it
       if (colorMode === 'stroke' && gFill && gFill.toLowerCase() === 'none') {
         innerContent = SF.pushFillNoneToChildren(innerContent);
+      } else if (colorMode === 'fill' && gFill && gFill.toLowerCase() === 'none') {
+        innerContent = SF.keepRootFillNone(innerContent);
       }
 
       var vbParts = viewBox.trim().split(/[\s,]+/).map(Number);
@@ -381,6 +385,8 @@
 
         if (colorMode === 'stroke' && gFill && gFill.toLowerCase() === 'none') {
           innerContent = SF.pushFillNoneToChildren(innerContent);
+        } else if (colorMode === 'fill' && gFill && gFill.toLowerCase() === 'none') {
+          innerContent = SF.keepRootFillNone(innerContent);
         }
 
         var name = gId;

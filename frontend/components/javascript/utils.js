@@ -577,9 +577,14 @@
   SF.detectColorMode = function (svgEl, innerContent, rootFill, rootStroke) {
     var isFillNone = rootFill && rootFill.toLowerCase() === 'none';
 
-    // If root explicitly sets fill="none", it's stroke-based
+    // fill="none" on the root usually means a stroke icon — but design tools (Figma) also write it on FILL icons,
+    // whose shapes then paint themselves (<path fill="#313949">). Treating those as stroke icons drew an outline
+    // around every shape. It is a fill icon when a shape has a fill of its own and nothing is stroked.
     if (isFillNone) {
-      return 'stroke';
+      var shapes = innerContent.replace(/<(rect|svg)\b[^>]*>/gi, '');
+      var strokes = (!!rootStroke && String(rootStroke).toLowerCase() !== 'none') || /\bstroke\s*[=:]\s*["']?\s*(?!none\b)[^"'\s;>]/i.test(shapes);
+      var ownFill = /\bfill\s*[=:]\s*["']?\s*(?!none\b)[^"'\s;>]/i.test(shapes);
+      return !strokes && ownFill ? 'fill' : 'stroke';
     }
     // If root has stroke but no fill (or fill is unset), check content
     if (rootStroke && !rootFill) {
@@ -643,6 +648,19 @@
       // Otherwise inject fill="none"
       return openTag + ' fill="none"' + attrs + close;
     });
+  };
+
+  /**
+   * A FILL icon whose root said fill="none": a shape without a fill of its own was invisible in the file (it inherits
+   * "none"). The root is not kept, so that "none" is kept as a wrapping group — the same inheritance, nothing else
+   * changes. Content whose shapes all declare a fill is returned as it is.
+   */
+  SF.keepRootFillNone = function (content) {
+    var re = /<(?:path|circle|ellipse|rect|line|polyline|polygon|text|use)\b([^>]*?)\/?>/gi, m;
+    while ((m = re.exec(content)) !== null) {
+      if (!/\bfill\s*=/i.test(m[1]) && !/\bstyle\s*=\s*["'][^"']*\bfill\s*:/i.test(m[1])) return '<g fill="none">' + content + '</g>';
+    }
+    return content;
   };
 
   /** Remove redundant xmlns attributes and empty <g> tags from serialized SVG inner content */

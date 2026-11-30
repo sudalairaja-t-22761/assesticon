@@ -81,7 +81,10 @@ const flatten = (row, table) => (row && row[table] ? row[table] : row);
 // rows): once workflow_store grew past that, newer records (a new request, events, log entries) were never read
 // back. Page through with next_token until the table is done.
 const PAGE_ROWS = 300;
-async function readAllRows(table) {
+// The login table's ID (the sign-in code in index.js inserts with the same ID). USER_DATA_TABLE_ID overrides it.
+const USER_DATA_TABLE_ID = process.env.USER_DATA_TABLE_ID || "49699000000329011";
+let userDataWay = null; // which way of reading user_data worked last (0 by id, 1 by name, 2 ZCQL)
+async function readPages(table) {
     const out = [];
     let nextToken;
     for (let page = 0; page < 1000; page++) {
@@ -91,6 +94,23 @@ async function readAllRows(table) {
         nextToken = resp.next_token;
     }
     return out;
+}
+// A read that spans several pages can fail in the middle when a row is deleted meanwhile (the next_token of a page
+// points at a row; Catalyst then answers "No such resource with the given id exists"), or on a passing Data Store
+// error. The read changes nothing, so it is simply started again from the first page, twice at most.
+async function readAllRows(table) {
+    let last;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try { return await readPages(table); }
+        catch (e) {
+            last = e;
+            const msg = String((e && e.message) || e);
+            if (/table|column|invalid|unauthori[sz]ed|permission/i.test(msg) && !/no such resource/i.test(msg)) break; // a setup problem: retrying cannot help
+            console.warn(`[store] read failed (attempt ${attempt + 1} of 3), reading again: ${msg}`);
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+        }
+    }
+    throw last;
 }
 
 function encode(record) {
@@ -152,6 +172,36 @@ function forRequest(req) {
 
     const ds = catalyst.initialize(req).datastore();
     const store = () => ds.table(STORE_TABLE);
+    // `user_data` (one row per person who signed in) is not found by its NAME through the row API here ("No such
+    // resource with the given id exists"), although the sign-in code writes to it by its table ID and queries it with
+    // ZCQL. So: the table ID first, then the name, then ZCQL. If none works the list is empty — the callers only use
+    // it for display names, and members have their own table — rather than failing the whole request.
+    async function readUserData() {
+        const ways = [
+            () => readPages(ds.table(USER_DATA_TABLE_ID)),
+            () => readPages(ds.table("user_data")),
+            async () => {
+                const zcql = catalyst.initialize(req).zcql(), out = [];
+                for (let offset = 0; offset < 30000; offset += 300) {
+                    const rows = (await zcql.executeZCQLQuery(`SELECT * FROM user_data LIMIT ${offset}, 300`)) || [];
+                    out.push(...rows);
+                    if (rows.length < 300) break;
+                }
+                return out;
+            }
+        ];
+        const order = userDataWay === null ? [0, 1, 2] : [userDataWay].concat([0, 1, 2].filter((i) => i !== userDataWay));
+        const errors = [];
+        for (const i of order) {
+            try {
+                const rows = ((await ways[i]()) || []).map((r) => flatten(r, "user_data"));
+                userDataWay = i; // remember what works on this instance
+                return rows;
+            } catch (e) { errors.push(String((e && e.message) || e)); }
+        }
+        console.error("[store] user_data could not be read (by id, by name, by ZCQL):", errors.join(" | "));
+        return [];
+    }
     const ldb = {}; // generic-store implementations, used when a mapped table is not available
     const mapped = {
         // Insert rows into a mapped table. The first row is inserted alone to learn whether the optional columns
@@ -232,6 +282,7 @@ function forRequest(req) {
     };
     Object.assign(ldb, {
         async all(table) {
+            if (table === "user_data") return readUserData();
             if (REAL_TABLES.has(table)) return ((await readAllRows(ds.table(table))) || []).map((r) => flatten(r, table));
             const rows = (await guard(() => readAllRows(store())) || []).map((r) => flatten(r, STORE_TABLE));
             return rows.filter((r) => r.coll === table).map(decode);
@@ -287,4 +338,4 @@ function forRequest(req) {
     return api;
 }
 
-module.exports = { forRequest, STORE_TABLE, MAX_DATA };
+module.exports = { forRequest, STORE_TABLE, MAX_DATA, readAllRows };

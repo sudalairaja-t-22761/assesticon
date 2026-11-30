@@ -1516,6 +1516,8 @@ function wfSanitizeName(raw, fallback) {
         .toLowerCase().replace(/-+/g, "-").replace(/^-+|-+$/g, "") || fallback || "icon";
 }
 
+const { evenOddToNonZero: wfEvenOddToNonZero } = require("./lib/font-winding");
+
 function wfPrepSvg(svgText) {
     // Strip XML declaration — cheerio/svgtofont's css-what parser treats the
     // whole file content as a CSS selector when an <?xml …?> prolog is present.
@@ -1532,6 +1534,24 @@ function wfPrepSvg(svgText) {
         $svg.removeAttr("width").removeAttr("height");
         if (($svg.attr("fill") || "").toLowerCase() === "none") $svg.removeAttr("fill");
         $svg.removeAttr("stroke");
+        // A font glyph is only outlines: it cannot clip or mask. The font builder draws EVERY shape it finds, so the
+        // frame design tools export (<clipPath><rect width="16" height="16"/></clipPath>) became a solid square
+        // covering the icon. Clip and mask definitions are dropped, with the attributes that point at them.
+        $d("clipPath, mask").remove();
+        $d("[clip-path]").removeAttr("clip-path");
+        $d("[mask]").removeAttr("mask");
+        $d("defs").each((_, el) => { if (!$d(el).children().length) $d(el).remove(); });
+        // A font knows only the non-zero fill rule: holes of fill-rule="evenodd" paths were filled in. Those paths
+        // are redrawn with their holes running the opposite way, which looks the same in a font.
+        $d("path[d]").each((_, el) => {
+            const $p = $d(el);
+            const rule = $p.attr("fill-rule") || (/fill-rule\s*:\s*([a-z]+)/i.exec($p.attr("style") || "") || [])[1]
+                || $p.closest("[fill-rule]").attr("fill-rule") || "";
+            if (String(rule).toLowerCase() !== "evenodd") return;
+            $p.attr("d", wfEvenOddToNonZero($p.attr("d")));
+            $p.attr("fill-rule", "nonzero");
+            if ($p.attr("style")) $p.attr("style", $p.attr("style").replace(/fill-rule\s*:\s*[a-z]+\s*;?/i, ""));
+        });
         return $d.html();
     } catch (_) { return svgText; }
 }
