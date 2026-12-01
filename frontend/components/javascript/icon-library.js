@@ -1057,7 +1057,7 @@
       // Give the page a tick to render then load icons
       setTimeout(function () {
         if (typeof SF.loadIconsIntoWebfont === 'function') {
-          SF.loadIconsIntoWebfont(valid);
+          SF.loadIconsIntoWebfont(valid, { ask: true });
         } else {
           SF.showToast('WebFont page not ready – please try again');
         }

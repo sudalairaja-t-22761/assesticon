@@ -1587,156 +1587,297 @@ const wfUpload = multer({
     }
 });
 
-app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
-    const fontName = wfSanitizeName(req.body.fontName, "iconfont");
-    const mode     = req.body.mode === "sprite" ? "sprite" : "files";
-    const files    = req.files || [];
-    if (!files.length) return res.status(400).json({ error: "No SVG files received" });
+// ── Saved web fonts: one entry per name, with versions (lib/webfont-store.js) ──
+const wfLib = require("./lib/webfont-store");
 
-    const tmpDir  = `/tmp/wf-${uuidv4()}`;
-    const srcDir  = `${tmpDir}/src`;
-    const distDir = `${tmpDir}/dist`;
+// Where the saved fonts live: Stratus on the deployed tool, a folder on disk in local development.
+function wfIo(req) {
+    if (shouldUseStratus(req)) {
+        return { get: k => stratusGet(req, k), put: (k, b, ct) => stratusPut(req, k, b, ct), del: k => stratusDelete(req, k) };
+    }
+    const root = path.join(LOCAL_WF_DIR, "store");
+    const at = (k) => {
+        const f = path.join(root, String(k));
+        if (!f.startsWith(root + path.sep)) throw new Error("Bad key");
+        return f;
+    };
+    return {
+        get: (k) => fsAsync.readFile(at(k)),
+        put: async (k, b) => { await fsAsync.mkdir(path.dirname(at(k)), { recursive: true }); await fsAsync.writeFile(at(k), b); },
+        del: (k) => fsAsync.unlink(at(k)).catch(() => {})
+    };
+}
+
+// Who is asking. Without sessions (local development with no SESSION_SECRET) everything is allowed.
+async function wfViewer(req) {
+    const v = await spViewer(req);
+    v.open = !SESSION_SECRET;
+    return v;
+}
+// Everyone may open and download a font; only its creator and admins may add icons to it or delete it.
+const wfCanEdit = (entry, viewer) => viewer.open || viewer.role === "admin" || (!!entry.owner && entry.owner === viewer.email);
+
+function wfPublic(entry, viewer) {
+    const latest = entry.versions.find(x => x.v === entry.version) || entry.versions[entry.versions.length - 1];
+    return {
+        id: entry.id, fontName: entry.fontName, owner: entry.owner || "", ownerName: entry.ownerName || "",
+        createdAt: entry.createdAt || null, updatedAt: entry.updatedAt || null, savedAt: entry.updatedAt || entry.createdAt || null,
+        ts: String(latest.ts || ""), version: entry.version, iconCount: entry.iconCount, folderKey: latest.folderKey,
+        canEdit: wfCanEdit(entry, viewer),
+        versions: entry.versions.slice().sort((a, b) => b.v - a.v)
+            .map(x => ({ v: x.v, ts: x.ts, by: x.byName || x.by || "", iconCount: x.iconCount, added: x.added, folderKey: x.folderKey }))
+    };
+}
+
+// A font name is also the CSS class prefix (.name-icon), so it starts with a letter.
+function wfFontNameProblem(name) {
+    if (!name) return "Give the web font a name";
+    if (!/^[a-z]/.test(name)) return "The name must start with a letter";
+    if (name.length > 32) return "The name can have at most 32 characters";
+    return "";
+}
+
+// A font draws filled outlines only. True when nothing in the drawing is filled: every shape has fill="none" (its
+// own, or inherited from a group or the root) — an icon made of strokes.
+function wfNothingFilled(svgText) {
+    try {
+        const $ = cheerio.load(String(svgText).replace(/^<\?xml[^?]*\?>\s*/i, ""), { xmlMode: true });
+        const fillOf = (el) => {
+            for (let n = el; n && n.type === "tag"; n = n.parent) {
+                const st = /(?:^|;)\s*fill\s*:\s*([^;]+)/i.exec((n.attribs && n.attribs.style) || "");
+                const v = st ? st[1] : n.attribs && n.attribs.fill;
+                if (v != null && String(v).trim() !== "") return String(v).trim().toLowerCase();
+            }
+            return "black";
+        };
+        let filled = false;
+        $("path, rect, circle, ellipse, polygon, polyline").each((_, el) => {
+            if ($(el).closest("clipPath, mask, defs").length) return;
+            if (fillOf(el) !== "none") filled = true;
+        });
+        return !filled;
+    } catch (_) { return false; }
+}
+
+// The uploaded icons as [{ name, svg }]: one per file, or one per symbol / named shape of a sprite.
+function wfIncomingIcons(mode, files) {
+    const out = [];
+    if (mode !== "sprite") {
+        for (const file of files) out.push({ name: wfSanitizeName(file.originalname.replace(/\.svg$/i, "")), svg: file.buffer.toString("utf8") });
+        return out;
+    }
+    const $ = cheerio.load(files[0].buffer.toString("utf8"), { xmlMode: true });
+    const svgNs  = $("svg").first().attr("xmlns") || wfLib.SVG_NS;
+    const nsAttr = ` xmlns="${svgNs}"`;
+    const elById = {};
+    $("[id]").each((_, el) => { elById[$(el).attr("id")] = el; });
+    $("symbol[id]").each((_, sym) => {
+        const rawId = $(sym).attr("id");
+        if (!rawId || WF_SKIP_ID.test(rawId)) return;
+        const $sym = $(sym).clone();
+        $sym.find("use").each((_, use) => {
+            const href = ($(use).attr("href") || $(use).attr("xlink:href") || "").replace(/^#/, "");
+            if (href && elById[href]) $(use).replaceWith($(elById[href]).clone());
+        });
+        out.push({ name: wfSanitizeName(rawId), svg: `<svg${nsAttr} viewBox="${$(sym).attr("viewBox") || "0 0 24 24"}">${$sym.html() || ""}</svg>` });
+    });
+    $("svg > path[id], svg > g[id]").each((_, el) => {
+        const rawId = $(el).attr("id");
+        if (!rawId || WF_SKIP_ID.test(rawId)) return;
+        const rootVb = $("svg").attr("viewBox") || `0 0 ${parseFloat($("svg").attr("width")) || 24} ${parseFloat($("svg").attr("height")) || 24}`;
+        out.push({ name: wfSanitizeName(rawId), svg: `<svg${nsAttr} viewBox="${rootVb}">${$.html(el)}</svg>` });
+    });
+    return out;
+}
+
+function wfCssAndPreview(fontName, glyphs, has) {
+    const ts       = Date.now();
+    const srcParts = [
+        has.eot   ? `url("${fontName}.eot?t=${ts}#iefix") format("embedded-opentype")` : null,
+        has.woff2 ? `url("${fontName}.woff2?t=${ts}") format("woff2")`  : null,
+        has.woff  ? `url("${fontName}.woff?t=${ts}") format("woff")`    : null,
+        has.ttf   ? `url("${fontName}.ttf?t=${ts}") format("truetype")` : null,
+        has.svg   ? `url("${fontName}.svg?t=${ts}#${fontName}") format("svg")` : null
+    ].filter(Boolean).join(",\n       ");
+
+    const css = [
+        `@font-face {`, `  font-family: "${fontName}";`,
+        has.eot ? `  src: url("${fontName}.eot?t=${ts}");` : null,
+        `  src: ${srcParts};`, `  font-weight: normal;`, `  font-style: normal;`, `}`, ``,
+        `[class^="${fontName}-"], [class*=" ${fontName}-"] {`,
+        `  font-family: "${fontName}" !important;`, `  speak: none;`, `  font-style: normal;`,
+        `  font-weight: normal;`, `  font-variant: normal;`, `  text-transform: none;`,
+        `  line-height: 1;`, `  -webkit-font-smoothing: antialiased;`,
+        `  -moz-osx-font-smoothing: grayscale;`, `}`, ``,
+        ...glyphs.map(g => `.${fontName}-${g.name}:before { content: "\\${g.cp}"; }`)
+    ].filter(l => l !== null).join("\n");
+
+    const previewHtml = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${fontName}</title><link rel="stylesheet" href="${fontName}.css"><style>body{font-family:-apple-system,sans-serif;padding:24px;background:#f8f9fa;margin:0}h1{color:#1a1a2e;margin-bottom:4px}.sub{color:#666;margin-bottom:24px;font-size:14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:12px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px 8px;text-align:center;cursor:pointer;transition:all .15s}.card:hover{box-shadow:0 4px 16px rgba(0,0,0,.1);border-color:#6366f1}.card i{font-size:28px;display:block;margin-bottom:8px;color:#374151}.card span{font-size:10px;color:#6b7280;display:block;word-break:break-all}.t{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(100px);background:#1e293b;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;transition:transform .2s;pointer-events:none}.t.show{transform:translateX(-50%) translateY(0)}</style></head><body><h1>${fontName}</h1><p class="sub">${glyphs.length} icon${glyphs.length !== 1 ? "s" : ""} &mdash; click to copy class</p><div class="grid">${glyphs.map(g => `<div class="card" onclick="cp('${fontName} ${fontName}-${g.name}')"><i class="${fontName} ${fontName}-${g.name}"></i><span>${g.name}</span></div>`).join("")}</div><div class="t" id="t">Copied!</div><script>function cp(c){navigator.clipboard.writeText(c).catch(function(){var x=document.createElement("textarea");x.value=c;document.body.appendChild(x);x.select();document.execCommand("copy");document.body.removeChild(x)});var t=document.getElementById("t");t.classList.add("show");setTimeout(function(){t.classList.remove("show")},2000)}</script></body></html>`;
+
+    return { css, previewHtml };
+}
+
+const wfB64 = (buf) => (buf ? Buffer.from(buf).toString("base64") : null);
+
+// GET /webfont-name?name= — is this font name free?
+app.get("/webfont-name", async (req, res) => {
+    try {
+        const name = wfSanitizeName(req.query.name, "");
+        const problem = wfFontNameProblem(name);
+        if (problem) return res.json({ name, valid: false, available: false, message: problem });
+        const idx = await wfLib.createStore(wfIo(req)).readIndex();
+        const taken = !!wfLib.findByName(idx, name);
+        res.json({ name, valid: true, available: !taken, message: taken ? `A web font named "${name}" already exists` : "" });
+    } catch (err) {
+        console.error("[webfont-name]", err);
+        res.status(500).json({ error: err.message || "Could not check the name" });
+    }
+});
+
+// POST /generate — build a font and save it.
+//   fontName            a NEW font (the name must be free)
+//   baseId              add the uploaded icons to this saved font: its icons stay, with their codes; icons whose
+//                       name is already in the font are skipped; the new ones follow. Saved as the next version.
+//   mode, files         the icons: SVG files, or one sprite
+app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
+    const mode  = req.body.mode === "sprite" ? "sprite" : "files";
+    const files = req.files || [];
+    const tmpDir = path.join(os.tmpdir(), `wf-${uuidv4()}`);
 
     try {
-        await fsAsync.mkdir(srcDir,  { recursive: true });
-        await fsAsync.mkdir(distDir, { recursive: true });
+        const viewer = await wfViewer(req);
+        if (!viewer.open && !viewer.email) return res.status(401).json({ error: "Sign in to create a web font" });
 
-        const iconNames = [];
-        const uniq = base => { let n = base, i = 2; while (iconNames.includes(n)) n = `${base}-${i++}`; return n; };
+        const store  = wfLib.createStore(wfIo(req));
+        let idx      = await store.readIndex();
+        const baseId = String(req.body.baseId || "").trim();
+        let entry = null, existing = [], fontName;
 
-        if (mode === "sprite") {
-            const $ = cheerio.load(files[0].buffer.toString("utf8"), { xmlMode: true });
-            // Reuse the sprite's own SVG namespace for the single-icon files.
-            const svgNs  = $("svg").first().attr("xmlns");
-            const nsAttr = svgNs ? ` xmlns="${svgNs}"` : "";
-            const elById = {};
-            $("[id]").each((_, el) => { elById[$(el).attr("id")] = el; });
-            $("symbol[id]").each(async (_, sym) => {
-                const rawId = $(sym).attr("id");
-                if (!rawId || WF_SKIP_ID.test(rawId)) return;
-                const $sym = $(sym).clone();
-                $sym.find("use").each((_, use) => {
-                    const href = ($(use).attr("href") || $(use).attr("xlink:href") || "").replace(/^#/, "");
-                    if (href && elById[href]) $(use).replaceWith($(elById[href]).clone());
-                });
-                const vb   = $(sym).attr("viewBox") || "0 0 24 24";
-                const name = uniq(wfSanitizeName(rawId));
-                iconNames.push(name);
-                await fsAsync.writeFile(`${srcDir}/${name}.svg`, wfPrepSvg(`<svg${nsAttr} viewBox="${vb}">${$sym.html() || ""}</svg>`), "utf8");
-            });
-            $("svg > path[id], svg > g[id]").each(async (_, el) => {
-                const rawId = $(el).attr("id");
-                if (!rawId || WF_SKIP_ID.test(rawId)) return;
-                const rootVb = $("svg").attr("viewBox") || `0 0 ${parseFloat($("svg").attr("width")) || 24} ${parseFloat($("svg").attr("height")) || 24}`;
-                const name   = uniq(wfSanitizeName(rawId));
-                iconNames.push(name);
-                await fsAsync.writeFile(`${srcDir}/${name}.svg`, wfPrepSvg(`<svg${nsAttr} viewBox="${rootVb}">${$.html(el)}</svg>`), "utf8");
-            });
+        if (baseId) {
+            entry = wfLib.findById(idx, baseId);
+            if (!entry) return res.status(404).json({ error: "This saved web font no longer exists" });
+            if (!wfCanEdit(entry, viewer)) return res.status(403).json({ error: "Only the person who created this web font, or an admin, can add icons to it" });
+            fontName = entry.fontName;
+            existing = await store.loadIcons(entry);
+            if (!existing.length) return res.status(409).json({ error: "The icons of this saved web font could not be read, so it cannot be extended" });
         } else {
-            for (const file of files) {
-                const name = uniq(wfSanitizeName(file.originalname.replace(/\.svg$/i, "")));
-                iconNames.push(name);
-                await fsAsync.writeFile(`${srcDir}/${name}.svg`, wfPrepSvg(file.buffer.toString("utf8")), "utf8");
-            }
+            fontName = wfSanitizeName(req.body.fontName, "");
+            const problem = wfFontNameProblem(fontName);
+            if (problem) return res.status(400).json({ error: problem });
+            if (wfLib.findByName(idx, fontName)) return res.status(409).json({ error: `A web font named "${fontName}" already exists. Choose another name, or add icons to the saved one.` });
         }
 
-        if (!iconNames.length) {
-            await fsAsync.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-            return res.status(400).json({ error: "No valid icons found" });
+        if (!files.length) return res.status(400).json({ error: "No SVG files received" });
+
+        // Which uploaded icons are new.
+        const inFont = new Set(existing.map(i => i.name));
+        const seen = new Set();
+        const skipped = [];
+        let fresh = [];
+        for (const ic of wfIncomingIcons(mode, files)) {
+            if (inFont.has(ic.name)) skipped.push({ name: ic.name, reason: "already in font" });
+            else if (seen.has(ic.name)) skipped.push({ name: ic.name, reason: "same name twice in this upload" });
+            else { seen.add(ic.name); fresh.push(ic); }
+        }
+        // A drawing made only of strokes has no outline to put in a font: it is left out and named.
+        const failed = [];
+        fresh = fresh.filter(ic => {
+            if (!wfNothingFilled(ic.svg)) return true;
+            failed.push({ name: ic.name, reason: "no filled shape (stroke-only icons cannot go into a font)" });
+            return false;
+        });
+        if (!fresh.length) {
+            return res.status(400).json({
+                error: failed.length ? "None of the new icons can be put in a font: they have no filled shape"
+                    : entry ? "Every icon is already in this web font — there is nothing new to add" : "No valid icons found",
+                skipped, failed
+            });
+        }
+        if (existing.length + fresh.length > wfLib.MAX_ICONS) {
+            return res.status(400).json({ error: `A web font can hold ${wfLib.MAX_ICONS} icons. This one would have ${existing.length + fresh.length}.` });
         }
 
-        const svgtofont = await _getWfSvgtofont();
-        await svgtofont({
-            src: srcDir, dist: distDir, fontName, css: true, startUnicode: 0xe001,
-            svgicons2svgfont: { fontHeight: 1000, normalize: true, fixedWidth: true, centerHorizontally: true }
+        // Codes: an icon keeps its code for ever, new icons get the next ones.
+        let next = existing.reduce((m, i) => Math.max(m, i.cp), wfLib.FIRST_CODE - 1) + 1;
+        fresh = fresh.map(ic => ({ name: ic.name, cp: next++, svg: ic.svg }));
+
+        const build = (icons, n) => wfLib.buildFont({
+            fontName, dir: path.join(tmpDir, String(n)),
+            glyphs: icons.map(ic => ({ name: ic.name, cp: ic.cp, svg: wfPrepSvg(ic.svg) }))
+        });
+        const all  = existing.concat(fresh);
+        const bufs = await build(all, 1);
+
+        const glyphs = all.map(ic => ({ name: ic.name, cp: ic.cp.toString(16) }));
+        const { css, previewHtml } = wfCssAndPreview(fontName, glyphs, { eot: true, woff2: true, woff: true, ttf: true, svg: true });
+        const sprite = wfLib.buildSprite(all);
+
+        // Save as the next version.
+        const now = new Date();
+        const v   = entry ? entry.version + 1 : 1;
+        const id  = entry ? entry.id : fontName;
+        const ver = { v, ts: now.getTime(), by: viewer.email || "", byName: viewer.name || "", iconCount: all.length, added: fresh.length, folderKey: `webfonts/${id}/v${v}` };
+        await store.saveVersion({ fontName }, ver, {
+            [`${fontName}.woff2`]: bufs.woff2, [`${fontName}.woff`]: bufs.woff, [`${fontName}.ttf`]: bufs.ttf,
+            [`${fontName}.eot`]: bufs.eot, [`${fontName}.svg`]: bufs.svg, [`${fontName}.css`]: css,
+            [`${fontName}_preview.html`]: previewHtml, [`${fontName}-sprite.svg`]: sprite,
+            "icons.json": JSON.stringify(all)
         });
 
-        const [woff2Buf, woffBuf, ttfBuf, eotBuf, svgBuf] = await Promise.all([
-            wfReadBuf(`${distDir}/${fontName}.woff2`),
-            wfReadBuf(`${distDir}/${fontName}.woff`),
-            wfReadBuf(`${distDir}/${fontName}.ttf`),
-            wfReadBuf(`${distDir}/${fontName}.eot`),
-            wfReadBuf(`${distDir}/${fontName}.svg`)
-        ]);
-
-        // ── Save to Catalyst File Store ──────────────────────────────────────
-        const stored = {};
-        if (WEBFONT_FOLDER_ID) {
-            try {
-                const folder = catalyst.initialize(req).filestore().folder(WEBFONT_FOLDER_ID);
-                const ts     = Date.now();
-                await Promise.all([
-                    woff2Buf && wfUploadFont(folder, `${fontName}-${ts}.woff2`, woff2Buf).then(id => { stored.woff2 = id; }),
-                    woffBuf  && wfUploadFont(folder, `${fontName}-${ts}.woff`,  woffBuf).then(id  => { stored.woff  = id; }),
-                    ttfBuf   && wfUploadFont(folder, `${fontName}-${ts}.ttf`,   ttfBuf).then(id   => { stored.ttf   = id; }),
-                    eotBuf   && wfUploadFont(folder, `${fontName}-${ts}.eot`,   eotBuf).then(id   => { stored.eot   = id; }),
-                    svgBuf   && wfUploadFont(folder, `${fontName}-${ts}.svg`,   svgBuf).then(id   => { stored.svg   = id; }),
-                ].filter(Boolean));
-                console.log("[webfont] saved to File Store:", stored);
-            } catch (storeErr) {
-                console.warn("[webfont] File Store save failed:", storeErr.message);
-            }
+        idx = await store.readIndex(); // read again: another save may have happened while this font was built
+        let saved = wfLib.findById(idx, id);
+        if (!entry && saved) return res.status(409).json({ error: `A web font named "${fontName}" already exists. Choose another name.` });
+        if (!saved) {
+            saved = { id, fontName, owner: viewer.email || "", ownerName: viewer.name || "", createdAt: now.toISOString(), versions: [] };
+            idx.entries.unshift(saved);
         }
-
-        let genCss = "";
-        for (const p of [`${distDir}/${fontName}.css`, `${distDir}/css/${fontName}.css`]) {
-            try { genCss = await fsAsync.readFile(p, "utf8"); break; } catch (_) {}
-        }
-
-        let glyphs = wfParseGlyphs(genCss, fontName);
-        if (!glyphs.length && svgBuf) {
-            const $sf = cheerio.load(svgBuf.toString("utf8"), { xmlMode: true });
-            $sf("glyph[unicode]").each((_, g) => {
-                const unicode = $sf(g).attr("unicode") || "", gname = $sf(g).attr("glyph-name") || "";
-                const cp = unicode.codePointAt(0);
-                if (gname && cp && cp >= 0xe001) glyphs.push({ name: gname, cp: cp.toString(16) });
-            });
-        }
-        if (!glyphs.length) glyphs = iconNames.map((name, i) => ({ name, cp: (0xe001 + i).toString(16) }));
-
-        const ts       = Date.now();
-        const srcParts = [
-            eotBuf   ? `url("${fontName}.eot?t=${ts}#iefix") format("embedded-opentype")` : null,
-            woff2Buf ? `url("${fontName}.woff2?t=${ts}") format("woff2")`  : null,
-            woffBuf  ? `url("${fontName}.woff?t=${ts}") format("woff")`    : null,
-            ttfBuf   ? `url("${fontName}.ttf?t=${ts}") format("truetype")` : null,
-            svgBuf   ? `url("${fontName}.svg?t=${ts}#${fontName}") format("svg")` : null
-        ].filter(Boolean).join(",\n       ");
-
-        const css = [
-            `@font-face {`, `  font-family: "${fontName}";`,
-            eotBuf ? `  src: url("${fontName}.eot?t=${ts}");` : null,
-            `  src: ${srcParts};`, `  font-weight: normal;`, `  font-style: normal;`, `}`, ``,
-            `[class^="${fontName}-"], [class*=" ${fontName}-"] {`,
-            `  font-family: "${fontName}" !important;`, `  speak: none;`, `  font-style: normal;`,
-            `  font-weight: normal;`, `  font-variant: normal;`, `  text-transform: none;`,
-            `  line-height: 1;`, `  -webkit-font-smoothing: antialiased;`,
-            `  -moz-osx-font-smoothing: grayscale;`, `}`, ``,
-            ...glyphs.map(g => `.${fontName}-${g.name}:before { content: "\\${g.cp}"; }`)
-        ].filter(l => l !== null).join("\n");
-
-        const previewHtml = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${fontName}</title><link rel="stylesheet" href="${fontName}.css"><style>body{font-family:-apple-system,sans-serif;padding:24px;background:#f8f9fa;margin:0}h1{color:#1a1a2e;margin-bottom:4px}.sub{color:#666;margin-bottom:24px;font-size:14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:12px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px 8px;text-align:center;cursor:pointer;transition:all .15s}.card:hover{box-shadow:0 4px 16px rgba(0,0,0,.1);border-color:#6366f1}.card i{font-size:28px;display:block;margin-bottom:8px;color:#374151}.card span{font-size:10px;color:#6b7280;display:block;word-break:break-all}.t{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(100px);background:#1e293b;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;transition:transform .2s;pointer-events:none}.t.show{transform:translateX(-50%) translateY(0)}</style></head><body><h1>${fontName}</h1><p class="sub">${glyphs.length} icon${glyphs.length !== 1 ? "s" : ""} &mdash; click to copy class</p><div class="grid">${glyphs.map(g => `<div class="card" onclick="cp('${fontName} ${fontName}-${g.name}')"><i class="${fontName} ${fontName}-${g.name}"></i><span>${g.name}</span></div>`).join("")}</div><div class="t" id="t">Copied!</div><script>function cp(c){navigator.clipboard.writeText(c).catch(function(){var x=document.createElement("textarea");x.value=c;document.body.appendChild(x);x.select();document.execCommand("copy");document.body.removeChild(x)});var t=document.getElementById("t");t.classList.add("show");setTimeout(function(){t.classList.remove("show")},2000)}</script></body></html>`;
+        saved.versions = saved.versions.filter(x => x.v !== v).concat([ver]);
+        saved.version = v;
+        saved.iconCount = all.length;
+        saved.updatedAt = now.toISOString();
+        delete saved.legacy;
+        await store.writeIndex(idx);
+        console.log(`[webfont] saved ${id} v${v}: ${all.length} icons (${fresh.length} new)`);
 
         res.json({
-            fontName,
-            icons:       glyphs.map(g => g.name),
-            css,
-            previewHtml,
-            stored,
-            fonts: {
-                woff2: woff2Buf ? woff2Buf.toString("base64") : null,
-                woff:  woffBuf  ? woffBuf.toString("base64")  : null,
-                ttf:   ttfBuf   ? ttfBuf.toString("base64")   : null,
-                eot:   eotBuf   ? eotBuf.toString("base64")   : null,
-                svg:   svgBuf   ? svgBuf.toString("base64")   : null
-            }
+            fontName, icons: glyphs.map(g => g.name), glyphs, css, previewHtml, sprite,
+            added: fresh.map(ic => ic.name), skipped, failed,
+            saved: wfPublic(saved, viewer),
+            fonts: { woff2: wfB64(bufs.woff2), woff: wfB64(bufs.woff), ttf: wfB64(bufs.ttf), eot: wfB64(bufs.eot), svg: wfB64(bufs.svg) }
         });
-
     } catch (err) {
         console.error("[webfont]", err);
         res.status(500).json({ error: err.message || "Font generation failed" });
     } finally {
         fsAsync.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});
+
+// GET /webfont/:id?v= — one saved font (a version of it) in the shape of a generate result, with its icons.
+app.get("/webfont/:id", async (req, res) => {
+    try {
+        const viewer = await wfViewer(req);
+        const store  = wfLib.createStore(wfIo(req));
+        const entry  = wfLib.findById(await store.readIndex(), req.params.id);
+        if (!entry) return res.status(404).json({ error: "This saved web font no longer exists" });
+        const ver = store.versionOf(entry, req.query.v);
+        if (!ver) return res.status(404).json({ error: "This version does not exist" });
+        const n = entry.fontName;
+        const [woff2, woff, ttf, eot, svg, cssBuf, htmlBuf, spriteBuf] = await Promise.all(
+            [`${n}.woff2`, `${n}.woff`, `${n}.ttf`, `${n}.eot`, `${n}.svg`, `${n}.css`, `${n}_preview.html`, `${n}-sprite.svg`].map(f => store.readFile(entry, ver.v, f)));
+        let sources = [];
+        try { sources = await store.loadIcons(entry, ver.v); } catch (e) { console.warn("[webfont] icons unreadable:", e.message); }
+        const glyphs = sources.map(ic => ({ name: ic.name, cp: ic.cp.toString(16) }));
+        res.json({
+            fontName: n, version: ver.v, icons: glyphs.map(g => g.name), glyphs, sources,
+            css: cssBuf ? cssBuf.toString("utf8") : "", previewHtml: htmlBuf ? htmlBuf.toString("utf8") : "",
+            sprite: spriteBuf ? spriteBuf.toString("utf8") : wfLib.buildSprite(sources),
+            saved: wfPublic(entry, viewer),
+            fonts: { woff2: wfB64(woff2), woff: wfB64(woff), ttf: wfB64(ttf), eot: wfB64(eot), svg: wfB64(svg) }
+        });
+    } catch (err) {
+        console.error("[webfont:get]", err);
+        res.status(500).json({ error: err.message || "Could not open the web font" });
     }
 });
 
@@ -1820,39 +1961,13 @@ app.post("/save-webfont", async (req, res) => {
 });
 
 // ===================================
-// LIST ALL SAVED WEBFONTS (no auth required — global bucket listing)
+// LIST SAVED WEBFONTS — one shared list; canEdit says whether this user may add icons or delete
 // ===================================
 app.get("/list-webfonts", async (req, res) => {
     try {
-        const inCatalyst = shouldUseStratus(req);
-
-        if (inCatalyst) {
-            let index;
-            try { index = JSON.parse((await stratusGet(req, "webfonts/_index.json")).toString("utf8")); }
-            catch (_) { index = { entries: [] }; }
-
-            const fonts = (index.entries || []).map(e => ({
-                id:        e.id,
-                fontName:  e.fontName,
-                ts:        e.ts,
-                savedAt:   e.savedAt || null,
-                folderKey: e.folderKey
-            }));
-            return res.json({ success: true, fonts });
-        }
-
-        // ── Local-dev fallback ────────────────────────────────────────────────
-        const idx = localWfRead();
-        const fonts = idx.entries.map(e => ({
-            id:        e.id,
-            fontName:  e.fontName,
-            ts:        e.ts,
-            savedAt:   e.savedAt || null,
-            folderKey: `local:${e.id}`,
-            files:     e.files || {}
-        }));
-        return res.json({ success: true, fonts });
-
+        const viewer = await wfViewer(req);
+        const idx = await wfLib.createStore(wfIo(req)).readIndex();
+        res.json({ success: true, fonts: idx.entries.map(e => wfPublic(e, viewer)) });
     } catch (err) {
         console.error("[list-webfonts]", err);
         res.status(500).json({ success: false, message: err.message || "List failed" });
@@ -1860,41 +1975,32 @@ app.get("/list-webfonts", async (req, res) => {
 });
 
 // ===================================
-// DELETE SAVED WEBFONT — removes Stratus objects + updates index (no auth required)
+// DELETE SAVED WEBFONT — creator or admin. ?v=N removes one version, without it the whole font goes.
 // ===================================
 app.delete("/delete-webfont/:id", async (req, res) => {
     try {
-        const entryId    = req.params.id;
-        const inCatalyst = shouldUseStratus(req);
-
-        if (inCatalyst) {
-            let index;
-            try { index = JSON.parse((await stratusGet(req, "webfonts/_index.json")).toString("utf8")); }
-            catch (_) { index = { entries: [] }; }
-
-            const entry = (index.entries || []).find(e => e.id === entryId);
-            if (!entry) return res.status(404).json({ success: false, message: "Not found" });
-
-            const fk   = entry.folderKey;
-            const name = entry.fontName;
-            await Promise.all(
-                ["woff2","woff","ttf","eot","svg","css"].map(ext => stratusDelete(req, `${fk}/${name}.${ext}`))
-                    .concat([stratusDelete(req, `${fk}/${name}_preview.html`)])
-            );
-            index.entries = index.entries.filter(e => e.id !== entryId);
-            await stratusPut(req, "webfonts/_index.json", Buffer.from(JSON.stringify(index, null, 2), "utf8"), "application/json");
-            return res.json({ success: true });
-        }
-
-        // ── Local-dev fallback ────────────────────────────────────────────────
-        const idx   = localWfRead();
-        const entry = idx.entries.find(e => e.id === entryId);
+        const viewer = await wfViewer(req);
+        const store  = wfLib.createStore(wfIo(req));
+        const idx    = await store.readIndex();
+        const entry  = wfLib.findById(idx, req.params.id);
         if (!entry) return res.status(404).json({ success: false, message: "Not found" });
-        if (entry.localDir) { try { fs.rmSync(entry.localDir, { recursive: true, force: true }); } catch (_) {} }
-        idx.entries = idx.entries.filter(e => e.id !== entryId);
-        localWfWrite(idx);
-        return res.json({ success: true });
+        if (!wfCanEdit(entry, viewer)) return res.status(403).json({ success: false, message: "Only the person who created this web font, or an admin, can delete it" });
 
+        const one = Number(req.query.v) || 0;
+        if (one && entry.versions.length > 1) {
+            const ver = entry.versions.find(x => x.v === one);
+            if (!ver) return res.status(404).json({ success: false, message: "This version does not exist" });
+            await store.deleteVersion(entry, ver);
+            entry.versions = entry.versions.filter(x => x.v !== one);
+            const latest = entry.versions.reduce((a, b) => (b.v > a.v ? b : a));
+            entry.version = latest.v;
+            entry.iconCount = latest.iconCount;
+        } else {
+            for (const ver of entry.versions) await store.deleteVersion(entry, ver);
+            idx.entries = idx.entries.filter(e => e.id !== entry.id);
+        }
+        await store.writeIndex(idx);
+        return res.json({ success: true });
     } catch (err) {
         console.error("[delete-webfont]", err);
         res.status(500).json({ success: false, message: err.message || "Delete failed" });
@@ -1903,35 +2009,21 @@ app.delete("/delete-webfont/:id", async (req, res) => {
 
 // ===================================
 // DOWNLOAD WEBFONT FILE
-// Stratus: GET /get-webfont-file?key={sub}/webfonts/{entryId}/{filename}
-// Local:   GET /get-webfont-file?key=local:{entryId}/{filename}
+// GET /get-webfont-file?key=webfonts/<id>/v<N>/<filename>
 // ===================================
 app.get("/get-webfont-file", async (req, res) => {
     const key = String(req.query.key || "");
     if (!key) return res.status(400).json({ success: false, message: "Missing key param" });
 
-    if (key.startsWith("local:")) {
-        const rest    = key.slice(6);
-        const slash   = rest.indexOf("/");
-        const entryId = rest.slice(0, slash);
-        const fname   = rest.slice(slash + 1);
-        const idx     = localWfRead();
-        const entry   = idx.entries.find(e => e.id === entryId);
-        if (!entry) return res.status(404).send("Not found");
-        const fpath   = path.join(entry.localDir, fname);
-        if (!fs.existsSync(fpath)) return res.status(404).send("File not found");
-        res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
-        return res.sendFile(fpath);
-    }
-
     try {
-        const buffer = await stratusGet(req, key);
+        if (!shouldUseStratus(req) && !key.startsWith("webfonts/")) return res.status(404).send("Not found");
+        const buffer = shouldUseStratus(req) ? await stratusGet(req, key) : await wfIo(req).get(key);
         const fname  = key.split("/").pop() || "download";
         res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
         res.setHeader("Cache-Control", "public, max-age=86400");
         return res.send(buffer);
     } catch (err) {
-        if (!res.headersSent) res.status(500).json({ success: false, message: err.message });
+        if (!res.headersSent) res.status(err.code === "ENOENT" ? 404 : 500).json({ success: false, message: err.message });
     }
 });
 

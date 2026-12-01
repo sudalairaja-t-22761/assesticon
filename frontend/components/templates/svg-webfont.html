@@ -12,13 +12,32 @@
       </div>
       <div>
         <h2>SVG to WebFont</h2>
-        <p>Convert SVG icons to WOFF2, WOFF, TTF, EOT &amp; CSS icon font</p>
+        <p>Create a named icon font (WOFF2, WOFF, TTF, EOT, CSS) with an SVG sprite, or add icons to a saved one</p>
       </div>
     </div>
   </div>
 
   <div class="panel" style="margin-top:0;border-top-left-radius:0;border-top-right-radius:0;margin-bottom:0;">
     <div class="panel-body" style="padding:20px 20px 24px;">
+
+      <!-- Target: a new font, or a saved font that gets more icons -->
+      <div class="wf-target">
+        <div class="wf-target-tabs" role="group" aria-label="Where the icons go">
+          <button type="button" class="wf-mode-btn active" id="wfTargetNew">New web font</button>
+          <button type="button" class="wf-mode-btn" id="wfTargetSaved">Add to saved web font</button>
+        </div>
+        <div class="wf-target-body" id="wfTargetNewBody">
+          <label for="wfFontName">Font name</label>
+          <input type="text" id="wfFontName" placeholder="for example crm-icons" spellcheck="false" autocomplete="off" maxlength="32">
+          <span class="wf-name-status" id="wfNameStatus"></span>
+        </div>
+        <div class="wf-target-body" id="wfTargetSavedBody" style="display:none">
+          <label for="wfSavedSelect">Saved web font</label>
+          <select id="wfSavedSelect"><option value="">Choose a saved web font…</option></select>
+          <span class="wf-name-status">Icons already in the font keep their place and code. New icons are added at the end.</span>
+        </div>
+        <div class="wf-target-hint" id="wfTargetHint" style="display:none"></div>
+      </div>
 
       <!-- Mode selector -->
       <div class="wf-mode-row">
@@ -86,16 +105,13 @@
 
       <!-- Config row -->
       <div class="wf-config-row">
-        <div class="wf-config-field">
-          <label for="wfFontName">Font Name</label>
-          <input type="text" id="wfFontName" value="iconfont" placeholder="iconfont" spellcheck="false" autocomplete="off">
-        </div>
         <div class="wf-badges">
           <span class="wf-badge">WOFF2</span>
           <span class="wf-badge">WOFF</span>
           <span class="wf-badge">TTF</span>
           <span class="wf-badge">EOT</span>
           <span class="wf-badge">CSS</span>
+          <span class="wf-badge">SVG SPRITE</span>
         </div>
         <button type="button" class="wf-gen-btn" id="wfGenerateBtn" disabled>
           <svg class="wf-btn-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -104,20 +120,26 @@
             <line x1="12" y1="15" x2="12" y2="3"/>
           </svg>
           <span class="wf-spinner"></span>
-          Generate &amp; Download
+          <span id="wfGenLabel">Generate &amp; save</span>
         </button>
       </div>
 
-      <!-- Pre-generation icon preview grid -->
+      <!-- Icons: what the chosen saved font holds, and what was uploaded -->
       <div id="wfPreviewSection" style="display:none">
-        <p class="wf-section-title">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
-            <rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>
-          </svg>
-          Icon Preview
-        </p>
-        <div id="wfPreviewGrid" class="wf-icon-grid"></div>
+        <div id="wfNewBlock">
+          <p class="wf-section-title">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+              <rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>
+            </svg>
+            <span id="wfNewTitleText">Icon Preview</span>
+          </p>
+          <div id="wfPreviewGrid" class="wf-icon-grid"></div>
+        </div>
+        <div id="wfBaseBlock" style="display:none">
+          <p class="wf-section-title">Already in the font <span id="wfBaseCount"></span></p>
+          <div id="wfBaseGrid" class="wf-icon-grid wf-grid-base"></div>
+        </div>
       </div>
 
       <!-- Post-generation result section -->
@@ -128,7 +150,7 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="20 6 9 17 4 12"/>
             </svg>
-            Generated Font
+            <span id="wfResultTitle">Generated Font</span>
             <span class="wf-result-badge" id="wfResultBadge">0 icons</span>
           </span>
           <button type="button" class="btn btn-ghost btn-sm" id="wfStartOverBtn">
@@ -140,9 +162,21 @@
           </button>
         </div>
 
-        <!-- Live font preview grid (click to copy class) -->
-        <p class="wf-section-title">Live Preview &mdash; click a card to copy class</p>
+        <p class="wf-result-note" id="wfResultNote"></p>
+
+        <!-- Live font preview grid (click to copy the span code) -->
+        <p class="wf-section-title">Live Preview &mdash; click an icon to copy its span code</p>
         <div id="wfFontGrid" class="wf-icon-grid"></div>
+
+        <!-- Code: span, CSS, sprite -->
+        <p class="wf-section-title" style="margin-top:4px">Code</p>
+        <div class="wf-code-tabs" role="tablist" aria-label="Code">
+          <button type="button" class="wf-code-tab active" data-wfcode="span">Span</button>
+          <button type="button" class="wf-code-tab" data-wfcode="css">CSS</button>
+          <button type="button" class="wf-code-tab" data-wfcode="sprite">Sprite</button>
+          <button type="button" class="wf-code-copy" id="wfCodeCopy">Copy</button>
+        </div>
+        <pre id="wfCssBlock" class="wf-css-block"></pre>
 
         <!-- Download buttons -->
         <p class="wf-section-title" style="margin-top:4px">Download</p>
@@ -153,6 +187,7 @@
           <button type="button" class="wf-dl-btn" id="wfDlEot" disabled>EOT</button>
           <button type="button" class="wf-dl-btn" id="wfDlSvgFont" disabled>SVG Font</button>
           <button type="button" class="wf-dl-btn" id="wfDlCss">CSS</button>
+          <button type="button" class="wf-dl-btn" id="wfDlSprite" disabled>SVG Sprite</button>
           <button type="button" class="wf-dl-zip-btn" id="wfDlZip" disabled>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -162,15 +197,6 @@
             Download All (.zip)
           </button>
         </div>
-        <div class="wf-dl-row">
-          <button type="button" class="wf-snippet-btn" id="wfCopySnippet">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>
-            </svg>
-            Copy HTML Snippet
-          </button>
-        </div>
-
         <!-- Add all icons to Library -->
         <div class="wf-dl-row" style="margin-top:8px">
           <button type="button" class="wf-save-btn" id="wfAddToLibraryBtn">
@@ -185,21 +211,6 @@
           <span class="wf-save-status" id="wfAddToLibraryStatus"></span>
         </div>
 
-        <!-- Save to Catalyst File Store -->
-        <div class="wf-dl-row" style="margin-top:8px">
-          <button type="button" class="wf-save-btn" id="wfSaveBtn">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-              <polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
-            </svg>
-            Save WebFont
-          </button>
-          <span class="wf-save-status" id="wfSaveStatus"></span>
-        </div>
-
-        <!-- CSS preview -->
-        <p class="wf-section-title" style="margin-top:6px">Generated CSS</p>
-        <pre id="wfCssBlock" class="wf-css-block"></pre>
 
       </div><!-- /wfResultSection -->
 

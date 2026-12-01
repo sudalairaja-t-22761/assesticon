@@ -109,3 +109,15 @@
 }
 .swf-zip-btn:hover  { background: var(--accent, #6366f1); color: #fff; }
 .swf-zip-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ── Saved web font card: versions and main actions ── */
+.swf-card .saved-folder-actions { display: flex; align-items: center; gap: 8px; }
+.swf-ver { height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-panel); color: var(--text-primary); font: inherit; font-size: 12px; }
+.swf-main-acts { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 8px; }
+.swf-act { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-panel); color: var(--text-primary); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.swf-act:hover { background: var(--bg-hover); }
+.swf-open { background: var(--accent); border-color: var(--accent); color: #fff; }
+.swf-open:hover { background: var(--accent); filter: brightness(.94); }
+#savedWebfontsList .swf-card { display: block; }
+#savedWebfontsList.saved-folders-grid { grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+.swf-card .saved-folder-header { flex-wrap: wrap; }

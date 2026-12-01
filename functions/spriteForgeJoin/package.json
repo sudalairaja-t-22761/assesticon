@@ -16,6 +16,7 @@
 		"express": "4.17.1",
 		"isomorphic-git": "1.43.1",
 		"multer": "1.4.5-lts.1",
+		"parse5": "7.3.0",
 		"svgtofont": "3.19.0",
 		"uuid": "9.0.0",
 		"zcatalyst-sdk-node": "3.4.0"

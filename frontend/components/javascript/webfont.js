@@ -18,11 +18,17 @@
   // ── State ────────────────────────────────────────────────────────────────
 
   var wf = {
-    mode: 'files',
-    icons: [],        // { name, svgText, file } (files) | { name, viewBox, svgPreview } (sprite)
-    spriteFile: null,
+    mode: 'files',        // how an upload is read: 'files' (one icon per SVG) or 'sprite' (one icon per symbol)
+    icons: [],            // uploaded icons, { name, svgText } — from files, a sprite or the Library, all in one list
+    base: [],             // the icons of the saved font chosen as target, { name, svgText }
+    target: { kind: 'new' }, // 'new' (a font with a new name) | 'saved' { id, fontName, version, canEdit, … }
+    name: { ok: false, msg: '', value: '' }, // the new font's name and whether it is free
+    savedList: [],
     fontName: 'iconfont',
-    result: null
+    result: null,         // the font on show: a generate result, or a saved font opened for preview
+    pick: '',             // the icon whose code the code panel shows
+    codeTab: 'span',
+    busy: false
   };
 
   // ── Helpers ──────────────────────────────────────────────────────────────
@@ -59,7 +65,8 @@
 
   function copyText(text, successMsg) {
     if (navigator.clipboard) {
-      navigator.clipboard.writeText(text).then(function () { showToast(successMsg || 'Copied!'); });
+      navigator.clipboard.writeText(text).then(function () { showToast(successMsg || 'Copied!'); })
+        .catch(function () { showToast('Could not copy — select the code and copy it', 3000); });
     } else {
       var ta = document.createElement('textarea');
       ta.value = text;
@@ -76,31 +83,29 @@
 
   function reset() {
     wf.icons = [];
-    wf.spriteFile = null;
+    wf.base = [];
     wf.result = null;
+    wf.busy = false;
 
-    $('#wfDropZone').removeClass('has-files drag-over');
-    $('#wfDzIdle').show();
-    $('#wfDropStatus').hide();
+    $('#wfDropZone').removeClass('drag-over');
     $('#wfFileInput').val('');
-    $('#wfPreviewSection').hide();
-    $('#wfPreviewGrid').empty();
     $('#wfResultSection').hide();
     $('#wfFontGrid').empty();
     $('#wfCssBlock').text('');
-    $('#wfGenerateBtn').prop('disabled', true).removeClass('loading');
-    $('#wfDlWoff2, #wfDlWoff, #wfDlTtf, #wfDlEot, #wfDlSvgFont, #wfDlZip').prop('disabled', true);
+    $('#wfGenerateBtn').removeClass('loading');
     $('#wf-font-style').remove();
     _stopLoadingBar();
     _hideParsing();
     showError('');
+    setTarget('new');
+    checkName();
   }
 
   // ── Mode switch ──────────────────────────────────────────────────────────
 
+  // Only how the next upload is read changes; the icons already loaded stay.
   function setMode(mode) {
     wf.mode = mode;
-    reset();
     $('#wfModeFiles, #wfModeSprite').removeClass('active');
     if (mode === 'files') {
       $('#wfModeFiles').addClass('active');
@@ -111,7 +116,7 @@
       $('#wfModeSprite').addClass('active');
       $('#wfFileInput').removeAttr('multiple');
       $('#wfDzText').text('Drop your SVG sprite here or click to browse');
-      $('#wfDzSub').text('One .svg file containing <symbol id="..."> elements');
+      $('#wfDzSub').text('One .svg file containing <symbol id="..."> elements — each symbol becomes an icon');
     }
   }
 
@@ -250,38 +255,182 @@
     return Promise.all(promises).then(function (items) { return items.filter(Boolean); });
   }
 
-  // ── Preview grid ─────────────────────────────────────────────────────────
+  // ── Small helpers ────────────────────────────────────────────────────────
 
-  function renderPreviewGrid() {
-    var $grid = $('#wfPreviewGrid');
-    $grid.empty();
-    wf.icons.forEach(function (icon) {
-      var src = wf.mode === 'sprite'
-        ? 'data:image/svg+xml,' + encodeURIComponent(icon.svgPreview)
-        : 'data:image/svg+xml,' + encodeURIComponent(icon.svgText);
-      $grid.append(
-        '<div class="wf-icon-card">' +
-          '<div class="wf-icon-card-preview"><img src="' + src + '" width="40" height="40" alt=""></div>' +
-          '<span class="wf-icon-card-name" title="' + icon.name + '">' + icon.name + '</span>' +
-        '</div>'
-      );
-    });
-    $('#wfPreviewSection').show();
+  function esc(s) { return $('<span>').text(s == null ? '' : String(s)).html().replace(/"/g, '&quot;'); }
+  function svgSrc(svg) { return 'data:image/svg+xml,' + encodeURIComponent(svg || ''); }
+  function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+  function sessionHeaders() {
+    var sid = SF.state && SF.state.auth && SF.state.auth.sessionId;
+    return sid ? { 'x-session-id': sid } : {};
   }
 
-  // ── After files are loaded ───────────────────────────────────────────────
+  // The uploaded icons that are not in the chosen saved font yet — the ones Generate will add.
+  function baseNames() { var m = {}; wf.base.forEach(function (ic) { m[ic.name] = true; }); return m; }
+  function newIcons() { var have = baseNames(); return wf.icons.filter(function (ic) { return !have[ic.name]; }); }
 
-  function onFilesLoaded() {
-    var n = wf.icons.length;
-    if (!n) return;
-    $('#wfDzIdle').hide();
-    $('#wfDropStatus').show();
-    $('#wfDropCountText').text(n + ' icon' + (n !== 1 ? 's' : '') + ' loaded');
-    $('#wfDropZone').addClass('has-files');
-    $('#wfGenerateBtn').prop('disabled', false);
+  // ── Icon preview: what is in the font already, and what will be added ────
+
+  function iconCard(icon, cls, note) {
+    return '<div class="wf-icon-card ' + (cls || '') + '"' + (note ? ' title="' + esc(note) + '"' : '') + '>' +
+      '<div class="wf-icon-card-preview"><img src="' + svgSrc(icon.svgText) + '" width="40" height="40" alt="" loading="lazy"></div>' +
+      '<span class="wf-icon-card-name" title="' + esc(icon.name) + '">' + esc(icon.name) + '</span>' +
+      (note ? '<span class="wf-icon-card-note">' + esc(note) + '</span>' : '') +
+    '</div>';
+  }
+
+  function renderPreviewGrid() {
+    var have = baseNames();
+    var saved = wf.target.kind === 'saved';
+    $('#wfBaseBlock').toggle(saved && wf.base.length > 0);
+    $('#wfBaseCount').text('(' + wf.base.length + ')');
+    $('#wfBaseGrid').html(wf.base.map(function (ic) { return iconCard(ic, 'wf-card-base'); }).join(''));
+
+    var fresh = 0;
+    $('#wfPreviewGrid').html(wf.icons.map(function (ic) {
+      if (have[ic.name]) return iconCard(ic, 'wf-card-skip', 'already in font — skipped');
+      fresh++;
+      return iconCard(ic, saved ? 'wf-card-new' : '');
+    }).join(''));
+    var skipped = wf.icons.length - fresh;
+    $('#wfNewTitleText').text(saved
+      ? 'New icons (' + fresh + ')' + (skipped ? ' — ' + plural(skipped, 'icon') + ' already in the font, skipped' : '')
+      : 'Icon Preview (' + wf.icons.length + ')');
+    $('#wfNewBlock').toggle(wf.icons.length > 0);
+    $('#wfPreviewSection').toggle(wf.icons.length > 0 || (saved && wf.base.length > 0));
+  }
+
+  // ── The state of the page: counts, hints, and whether Generate may be clicked ──
+
+  function refresh() {
+    var n = wf.icons.length, add = newIcons().length, t = wf.target;
+    $('#wfDzIdle').toggle(!n);
+    $('#wfDropStatus').toggle(!!n);
+    $('#wfDropCountText').text(plural(n, 'icon') + ' loaded');
+    $('#wfDropZone').toggleClass('has-files', !!n);
+
+    var ok, label, hint = '';
+    if (t.kind === 'saved') {
+      label = add ? 'Add ' + plural(add, 'icon') + ' & save v' + ((t.version || 0) + 1) : 'Add icons & save';
+      if (!t.id) hint = 'Choose a saved web font';
+      else if (t.loading) hint = 'Reading the icons of ' + t.fontName + '…';
+      else if (!t.canEdit) hint = 'Only ' + (t.ownerName || 'the person who created it') + ' or an admin can add icons to ' + t.fontName;
+      else if (t.old) hint = 'This is v' + t.shown + ', an older version. Icons are added to the latest version (v' + t.version + ').';
+      else if (!n) hint = t.fontName + ' has ' + plural(wf.base.length, 'icon') + '. Upload SVGs or a sprite to add more.';
+      else if (!add) hint = 'Every uploaded icon is already in ' + t.fontName + ' — nothing new to add.';
+      ok = !!t.id && !t.loading && t.canEdit && !t.old && add > 0;
+    } else {
+      label = 'Generate & save';
+      ok = n > 0 && wf.name.ok;
+      if (n && !wf.name.ok) hint = wf.name.msg || 'Give the web font a name';
+    }
+    $('#wfGenLabel').text(label);
+    $('#wfGenerateBtn').prop('disabled', !ok || wf.busy);
+    $('#wfTargetHint').text(hint).toggle(!!hint);
+    renderPreviewGrid();
+  }
+
+  // ── Font name: must be free ──────────────────────────────────────────────
+
+  function checkNameRemote(raw) {
+    return wfApiFetch('webfont-name?name=' + encodeURIComponent(raw || ''));
+  }
+
+  var _nameTimer = null, _nameSeq = 0;
+  function checkName() {
+    var raw = $.trim($('#wfFontName').val());
+    var $s = $('#wfNameStatus').removeClass('ok err');
+    wf.name = { ok: false, msg: '', value: '' };
+    clearTimeout(_nameTimer);
+    if (!raw) { $s.text(''); refresh(); return; }
+    $s.text('Checking…');
+    refresh();
+    var seq = ++_nameSeq;
+    _nameTimer = setTimeout(function () {
+      checkNameRemote(raw).then(function (r) {
+        if (seq !== _nameSeq) return;
+        wf.name = { ok: !!(r.valid && r.available), msg: r.message || '', value: r.name };
+        $s.addClass(wf.name.ok ? 'ok' : 'err').text(wf.name.ok ? '✓ “' + r.name + '” is free' : (r.message || 'This name cannot be used'));
+        refresh();
+      }).catch(function (err) {
+        if (seq !== _nameSeq) return;
+        $s.addClass('err').text(err.message || 'Could not check the name');
+        refresh();
+      });
+    }, 350);
+  }
+
+  // ── Target: a new font, or a saved one that gets more icons ──────────────
+
+  function setTarget(kind) {
+    wf.target = { kind: kind };
+    wf.base = [];
+    $('#wfTargetNew').toggleClass('active', kind === 'new');
+    $('#wfTargetSaved').toggleClass('active', kind === 'saved');
+    $('#wfTargetNewBody').toggle(kind === 'new');
+    $('#wfTargetSavedBody').toggle(kind === 'saved');
+    if (kind === 'saved') loadSavedSelect('');
+    refresh();
+  }
+
+  function loadSavedSelect(selectId) {
+    var $sel = $('#wfSavedSelect');
+    return wfApiFetch('list-webfonts').then(function (data) {
+      wf.savedList = data.fonts || [];
+      var mine = wf.savedList.filter(function (f) { return f.canEdit || String(f.id) === String(selectId); });
+      $sel.html('<option value="">' + (mine.length ? 'Choose a saved web font…' : 'No saved web font you can add to') + '</option>' +
+        mine.map(function (f) {
+          return '<option value="' + esc(f.id) + '">' + esc(f.fontName) + ' — v' + f.version +
+            (f.iconCount != null ? ', ' + plural(f.iconCount, 'icon') : '') + '</option>';
+        }).join(''));
+      $sel.val(selectId || '');
+    }).catch(function (err) {
+      $sel.html('<option value="">Could not load the saved web fonts</option>');
+      showError(err.message || 'Could not load the saved web fonts');
+    });
+  }
+
+  // Read a saved font and make it the target; `data` is passed when it was just fetched for a preview.
+  function useSaved(id, data, shownVersion) {
+    if (!id) { wf.target = { kind: 'saved' }; wf.base = []; refresh(); return $.Deferred().resolve().promise(); }
+    var apply = function (d) {
+      var s = d.saved || {};
+      wf.base = (d.sources || []).map(function (ic) { return { name: ic.name, svgText: ic.svg }; });
+      wf.target = {
+        kind: 'saved', id: s.id, fontName: d.fontName, version: s.version, shown: d.version,
+        old: d.version !== s.version, canEdit: !!s.canEdit, ownerName: s.ownerName || ''
+      };
+      refresh();
+      return d;
+    };
+    if (data) return $.Deferred().resolve(apply(data)).promise();
+    wf.target = { kind: 'saved', id: id, loading: true, fontName: ($('#wfSavedSelect option:selected').text() || '').split(' — ')[0] };
+    wf.base = [];
+    refresh();
+    return wfApiFetch('webfont/' + encodeURIComponent(id) + (shownVersion ? '?v=' + shownVersion : '')).then(apply).catch(function (err) {
+      wf.target = { kind: 'saved' };
+      $('#wfSavedSelect').val('');
+      refresh();
+      showError(err.message || 'Could not open the web font');
+    });
+  }
+
+  // ── Adding uploaded icons to the list ────────────────────────────────────
+
+  function addIcons(list) {
+    var have = {};
+    wf.icons.forEach(function (ic) { have[ic.name] = true; });
+    var twice = 0;
+    (list || []).forEach(function (ic) {
+      if (!ic || !ic.svgText) return;
+      if (have[ic.name]) { twice++; return; }
+      have[ic.name] = true;
+      wf.icons.push({ name: ic.name, svgText: ic.svgText });
+    });
+    if (twice) showToast(plural(twice, 'icon') + ' with a name already in the list ' + (twice === 1 ? 'was' : 'were') + ' not added again', 3200);
     $('#wfResultSection').hide();
     showError('');
-    renderPreviewGrid();
+    refresh();
   }
 
   // ── Handle dropped / selected files ─────────────────────────────────────
@@ -321,22 +470,20 @@
     if (!svgFiles.length) { showError('Please select SVG file(s)'); return; }
 
     if (wf.mode === 'sprite') {
-      wf.spriteFile = svgFiles[0];
       _showParsing(svgFiles[0].name);
       parseSpriteFile(svgFiles[0]).then(function (icons) {
         _hideParsing();
-        wf.icons = icons;
-        onFilesLoaded();
+        // every symbol becomes an icon of its own, the same as an uploaded SVG file
+        addIcons(icons.map(function (ic) { return { name: ic.name, svgText: ic.svgPreview }; }));
       }).catch(function (err) {
         _hideParsing();
+        refresh();
         showError(err.message || 'Failed to parse sprite');
-        reset();
       });
     } else {
       parseIndividualFiles(svgFiles).then(function (icons) {
         if (!icons.length) { showError('No valid SVG files found'); return; }
-        wf.icons = icons;
-        onFilesLoaded();
+        addIcons(icons);
       });
     }
   }
@@ -367,50 +514,61 @@
     return result;
   }
 
-  // ── Font grid (post-generation live preview) ─────────────────────────────
+  // ── Font grid (live preview drawn with the generated font) ───────────────
 
   function renderFontGrid(fontName, icons) {
-    var $grid = $('#wfFontGrid');
-    $grid.empty();
-    icons.forEach(function (name) {
-      var cls = fontName + ' ' + fontName + '-' + name;
-      $grid.append(
-        '<div class="wf-icon-card" data-wfclass="' + cls + '">' +
-          '<div class="wf-icon-card-preview"><i class="' + cls + '"></i></div>' +
-          '<span class="wf-icon-card-name" title="' + name + '">' + name + '</span>' +
-        '</div>'
-      );
-    });
+    $('#wfFontGrid').html(icons.map(function (name) {
+      var cls = fontName + '-' + name;
+      return '<div class="wf-icon-card' + (name === wf.pick ? ' wf-card-picked' : '') + '" data-wfclass="' + esc(cls) + '" data-wfname="' + esc(name) + '" title="Click to copy the span code">' +
+        '<div class="wf-icon-card-preview"><i class="' + esc(cls) + '"></i></div>' +
+        '<span class="wf-icon-card-name">' + esc(name) + '</span>' +
+      '</div>';
+    }).join(''));
+  }
+
+  // ── Code panel: span, CSS, sprite ────────────────────────────────────────
+
+  function spanCode(d, name) { return '<span class="' + d.fontName + '-' + name + '"></span>'; }
+  function codeText(tab) {
+    var d = wf.result;
+    if (!d) return '';
+    var name = wf.pick || d.icons[0] || 'icon-name';
+    if (tab === 'css') return d.css || '';
+    if (tab === 'sprite') {
+      return '<!-- ' + d.fontName + '-sprite.svg holds every icon as a <symbol> -->\n' +
+        '<svg width="16" height="16" aria-hidden="true">\n  <use href="' + d.fontName + '-sprite.svg#' + name + '"></use>\n</svg>';
+    }
+    return '<!-- once, in the page head -->\n<link rel="stylesheet" href="' + d.fontName + '.css">\n\n' +
+      '<!-- the icon: ' + name + ' -->\n' + spanCode(d, name);
+  }
+  function showCode(tab) {
+    wf.codeTab = tab || wf.codeTab || 'span';
+    $('.wf-code-tab').removeClass('active').filter('[data-wfcode="' + wf.codeTab + '"]').addClass('active');
+    $('#wfCssBlock').text(codeText(wf.codeTab));
   }
 
   // ── Generate ─────────────────────────────────────────────────────────────
 
   function doGenerate() {
-    if (!wf.icons.length) return;
-
-    var fontName = ($.trim($('#wfFontName').val()) || 'iconfont')
-      .replace(/[^a-zA-Z0-9]/g, '-').toLowerCase()
-      .replace(/-+/g, '-').replace(/^-+|-+$/g, '') || 'iconfont';
-    wf.fontName = fontName;
+    var t = wf.target;
+    var send = t.kind === 'saved' ? newIcons() : wf.icons.slice();
+    if (!send.length) return;
 
     var fd = new FormData();
-    fd.append('fontName', fontName);
-    fd.append('mode', wf.mode);
+    fd.append('mode', 'files');
+    if (t.kind === 'saved') fd.append('baseId', t.id);
+    else fd.append('fontName', wf.name.value || $.trim($('#wfFontName').val()));
+    send.forEach(function (icon) {
+      fd.append('files', new Blob([icon.svgText], { type: 'image/svg+xml' }), icon.name + '.svg');
+    });
 
-    if (wf.mode === 'sprite') {
-      fd.append('files', wf.spriteFile, wf.spriteFile.name);
-    } else {
-      wf.icons.forEach(function (icon) {
-        fd.append('files', icon.file, icon.file.name);
-      });
-    }
-
+    wf.busy = true;
     $('#wfGenerateBtn').prop('disabled', true).addClass('loading');
     $('#wfResultSection').hide();
     showError('');
     _startLoadingBar();
 
-    fetch(WEBFONT_API, { method: 'POST', body: fd })
+    fetch(WEBFONT_API, { method: 'POST', body: fd, headers: sessionHeaders() })
       .then(function (res) {
         return res.json().then(function (data) {
           if (!res.ok) throw new Error(data.error || ('Server error ' + res.status));
@@ -419,39 +577,71 @@
       })
       .then(function (data) {
         _stopLoadingBar();
-        wf.result = data;
-        showResult(data);
+        wf.busy = false;
+        // the font now holds these icons: it becomes the target, so more icons can follow
+        var svgOf = {};
+        wf.base.concat(wf.icons).forEach(function (ic) { if (!svgOf[ic.name]) svgOf[ic.name] = ic.svgText; });
+        data.sources = data.icons.map(function (n) { return { name: n, svg: svgOf[n] || '' }; });
+        data.version = data.saved.version;
+        wf.icons = [];
+        $('#wfTargetNew').removeClass('active'); $('#wfTargetSaved').addClass('active');
+        $('#wfTargetNewBody').hide(); $('#wfTargetSavedBody').show();
+        $('#wfFontName').val(''); $('#wfNameStatus').text(''); wf.name = { ok: false, msg: '', value: '' };
+        useSaved(data.saved.id, data);
+        loadSavedSelect(data.saved.id);
+        showResult(data, { fresh: true });
+        if (typeof SF.loadSavedWebFonts === 'function') SF.loadSavedWebFonts();
       })
       .catch(function (err) {
         _stopLoadingBar();
+        wf.busy = false;
         var msg = err.message || 'Generation failed';
-        if (msg.toLowerCase().indexOf('fetch') !== -1 || msg.toLowerCase().indexOf('network') !== -1 || msg.toLowerCase().indexOf('failed to fetch') !== -1) {
-          msg = 'Cannot connect to the server. Make sure the local function server is running: cd functions/spriteForgeJoin && node index.js';
-        }
+        if (/failed to fetch|networkerror/i.test(msg)) msg = 'Cannot reach the server. Check your connection and try again.';
         showError(msg);
-        $('#wfGenerateBtn').prop('disabled', false).removeClass('loading');
+        $('#wfGenerateBtn').removeClass('loading');
+        refresh();
       });
   }
 
-  function showResult(data) {
+  function resultNote(data, opts) {
+    var s = data.saved || {}, parts = [];
+    if (opts && opts.fresh) {
+      var added = (data.added || []).length;
+      parts.push('<b>Saved as ' + esc(data.fontName) + ' v' + s.version + '</b> — ' + plural(added, 'icon') + ' added, ' + plural(data.icons.length, 'icon') + ' in the font.');
+      var skip = data.skipped || [], fail = data.failed || [];
+      if (skip.length) parts.push(plural(skip.length, 'icon') + ' skipped (already in the font): ' + esc(skip.slice(0, 8).map(function (x) { return x.name; }).join(', ')) + (skip.length > 8 ? '…' : ''));
+      if (fail.length) parts.push('<span class="wf-note-warn">' + plural(fail.length, 'icon') + ' left out — no filled shape, so it cannot be drawn in a font: ' + esc(fail.map(function (x) { return x.name; }).join(', ')) + '</span>');
+    } else {
+      parts.push('<b>' + esc(data.fontName) + ' v' + data.version + '</b>' + (data.version !== s.version ? ' (latest is v' + s.version + ')' : '') +
+        ' — ' + plural(data.icons.length, 'icon') + (s.ownerName ? ', created by ' + esc(s.ownerName) : '') + '.');
+    }
+    return parts.join('<br>');
+  }
+
+  function showResult(data, opts) {
     var fontName = data.fontName;
     var fonts = data.fonts || {};
+    wf.result = data;
+    wf.fontName = fontName;
+    wf.pick = data.icons[0] || '';
 
     // Inject font via data URIs so icons render without a file server
     $('#wf-font-style').remove();
     $('<style id="wf-font-style">').text(injectFontCss(data.css, fontName, fonts)).appendTo('head');
 
-    if (fonts.woff2) $('#wfDlWoff2').prop('disabled', false);
-    if (fonts.woff) $('#wfDlWoff').prop('disabled', false);
-    if (fonts.ttf) $('#wfDlTtf').prop('disabled', false);
-    if (fonts.eot) $('#wfDlEot').prop('disabled', false);
-    if (fonts.svg) $('#wfDlSvgFont').prop('disabled', false);
-    // ZIP is always enabled once any font format is ready
+    $('#wfDlWoff2').prop('disabled', !fonts.woff2);
+    $('#wfDlWoff').prop('disabled', !fonts.woff);
+    $('#wfDlTtf').prop('disabled', !fonts.ttf);
+    $('#wfDlEot').prop('disabled', !fonts.eot);
+    $('#wfDlSvgFont').prop('disabled', !fonts.svg);
+    $('#wfDlSprite').prop('disabled', !data.sprite);
     $('#wfDlZip').prop('disabled', false);
 
-    $('#wfResultBadge').text(data.icons.length + ' icon' + (data.icons.length !== 1 ? 's' : ''));
-    $('#wfCssBlock').text(data.css);
-    $('#wfGenerateBtn').prop('disabled', false).removeClass('loading');
+    $('#wfResultTitle').text(opts && opts.fresh ? 'Generated Font' : 'Saved Font');
+    $('#wfResultBadge').text(plural(data.icons.length, 'icon'));
+    $('#wfResultNote').html(resultNote(data, opts));
+    showCode('span');
+    $('#wfGenerateBtn').removeClass('loading');
     $('#wfResultSection').show();
 
     // Wait for font load before rendering icon grid
@@ -468,12 +658,85 @@
     }, 200);
   }
 
+  // ── Dialog: name a new font, or pick the saved font the icons go into ────
+
+  function askTarget(count) {
+    var done = $.Deferred();
+    $('#wfDlg').remove();
+    var $d = $(
+      '<div class="wf-dlg-overlay" id="wfDlg"><div class="wf-dlg" role="dialog" aria-modal="true" aria-labelledby="wfDlgTitle">' +
+        '<h3 id="wfDlgTitle">Create a web font</h3>' +
+        '<p class="wf-dlg-sub">' + plural(count, 'icon') + ' selected from the Library.</p>' +
+        '<label class="wf-dlg-opt"><input type="radio" name="wfDlgKind" value="new" checked> <span>New web font</span></label>' +
+        '<div class="wf-dlg-body" data-kind="new">' +
+          '<input type="text" id="wfDlgName" placeholder="Font name, for example crm-icons" spellcheck="false" autocomplete="off" maxlength="32">' +
+          '<span class="wf-name-status" id="wfDlgNameStatus">Letters, numbers and “-”. It is also the CSS class prefix, so it cannot be changed later.</span>' +
+        '</div>' +
+        '<label class="wf-dlg-opt"><input type="radio" name="wfDlgKind" value="saved"> <span>Add to a saved web font</span></label>' +
+        '<div class="wf-dlg-body" data-kind="saved" style="display:none">' +
+          '<select id="wfDlgSaved"><option value="">Loading…</option></select>' +
+          '<span class="wf-name-status">Icons whose name is already in the font are skipped; new icons are added at the end.</span>' +
+        '</div>' +
+        '<div class="wf-dlg-actions"><button type="button" class="btn btn-ghost" id="wfDlgCancel">Cancel</button>' +
+          '<button type="button" class="btn btn-primary" id="wfDlgOk" disabled>Create web font</button></div>' +
+      '</div></div>').appendTo('body');
+
+    var state = { kind: 'new', nameOk: false, name: '' }, seq = 0, timer = null;
+    function sync() {
+      $d.find('.wf-dlg-body').each(function () { $(this).toggle($(this).data('kind') === state.kind); });
+      $('#wfDlgOk').text(state.kind === 'new' ? 'Create web font' : 'Continue')
+        .prop('disabled', state.kind === 'new' ? !state.nameOk : !$('#wfDlgSaved').val());
+    }
+    function close(value) { $d.remove(); $(document).off('.wfdlg'); done.resolve(value); }
+
+    $d.on('change', 'input[name="wfDlgKind"]', function () { state.kind = this.value; sync(); });
+    $d.on('change', '#wfDlgSaved', sync);
+    $d.on('input', '#wfDlgName', function () {
+      var raw = $.trim(this.value), $s = $('#wfDlgNameStatus').removeClass('ok err');
+      state.nameOk = false; clearTimeout(timer); sync();
+      if (!raw) { $s.text('Give the web font a name'); return; }
+      $s.text('Checking…');
+      var mine = ++seq;
+      timer = setTimeout(function () {
+        checkNameRemote(raw).then(function (r) {
+          if (mine !== seq) return;
+          state.nameOk = !!(r.valid && r.available); state.name = r.name;
+          $s.addClass(state.nameOk ? 'ok' : 'err').text(state.nameOk ? '✓ “' + r.name + '” is free' : (r.message || 'This name cannot be used'));
+          sync();
+        }).catch(function (err) { if (mine === seq) $s.addClass('err').text(err.message || 'Could not check the name'); });
+      }, 350);
+    });
+    $d.on('keydown', '#wfDlgName', function (e) { if (e.key === 'Enter' && !$('#wfDlgOk').prop('disabled')) $('#wfDlgOk').trigger('click'); });
+    $d.on('click', '#wfDlgCancel', function () { close(null); });
+    $d.on('mousedown', function (e) { if (e.target === $d[0]) close(null); });
+    $(document).on('keydown.wfdlg', function (e) { if (e.key === 'Escape') close(null); });
+    $d.on('click', '#wfDlgOk', function () {
+      close(state.kind === 'new' ? { kind: 'new', name: state.name } : { kind: 'saved', id: $('#wfDlgSaved').val() });
+    });
+
+    wfApiFetch('list-webfonts').then(function (data) {
+      var mine = (data.fonts || []).filter(function (f) { return f.canEdit; });
+      $('#wfDlgSaved').html('<option value="">' + (mine.length ? 'Choose a saved web font…' : 'No saved web font you can add to') + '</option>' +
+        mine.map(function (f) { return '<option value="' + esc(f.id) + '">' + esc(f.fontName) + ' — v' + f.version + (f.iconCount != null ? ', ' + plural(f.iconCount, 'icon') : '') + '</option>'; }).join(''));
+      if (!mine.length) $d.find('input[value="saved"]').prop('disabled', true);
+    }).catch(function () { $('#wfDlgSaved').html('<option value="">Could not load</option>'); });
+
+    setTimeout(function () { $('#wfDlgName').trigger('focus'); }, 30);
+    return done.promise();
+  }
+
   // ── Event wiring ─────────────────────────────────────────────────────────
 
   function init() {
     // Mode toggle
     $(document).on('click', '#wfModeFiles', function () { setMode('files'); });
     $(document).on('click', '#wfModeSprite', function () { setMode('sprite'); });
+
+    // Target: new font or saved font
+    $(document).on('click', '#wfTargetNew', function () { setTarget('new'); checkName(); });
+    $(document).on('click', '#wfTargetSaved', function () { setTarget('saved'); });
+    $(document).on('input', '#wfFontName', checkName);
+    $(document).on('change', '#wfSavedSelect', function () { $('#wfResultSection').hide(); useSaved(this.value); });
 
     // Sync hidden file input mode attribute when label is clicked
     $(document).on('click', '#wfDzLabel', function () {
@@ -507,9 +770,11 @@
       if (dt && dt.files && dt.files.length) handleFiles(dt.files);
     });
 
+    // Clear: only the uploaded icons go; the chosen font stays
     $(document).on('click', '#wfClearBtn', function (e) {
       e.stopPropagation();
-      reset();
+      wf.icons = [];
+      refresh();
     });
 
     $(document).on('click', '#wfGenerateBtn', function () {
@@ -534,6 +799,9 @@
     $(document).on('click', '#wfDlSvgFont', function () {
       if (wf.result) dlBlob(b64Blob(wf.result.fonts.svg, 'image/svg+xml'), wf.fontName + '.svg');
     });
+    $(document).on('click', '#wfDlSprite', function () {
+      if (wf.result && wf.result.sprite) dlBlob(new Blob([wf.result.sprite], { type: 'image/svg+xml' }), wf.fontName + '-sprite.svg');
+    });
     $(document).on('click', '#wfDlCss', function () {
       if (!wf.result) return;
       dlBlob(new Blob([wf.result.css], { type: 'text/css' }), wf.fontName + '.css');
@@ -550,28 +818,29 @@
       if (d.fonts.ttf)   zip.file(d.fontName + '.ttf',   d.fonts.ttf,   { base64: true });
       if (d.fonts.eot)   zip.file(d.fontName + '.eot',   d.fonts.eot,   { base64: true });
       if (d.fonts.svg)   zip.file(d.fontName + '.svg',   d.fonts.svg,   { base64: true });
+      if (d.sprite)      zip.file(d.fontName + '-sprite.svg', d.sprite);
       zip.file(d.fontName + '.css', d.css);
-      zip.file('preview.html', d.previewHtml);
+      if (d.previewHtml) zip.file('preview.html', d.previewHtml);
       zip.generateAsync({ type: 'blob' }).then(function (blob) {
         dlBlob(blob, d.fontName + '-webfont.zip');
         showToast('Downloaded ' + d.fontName + '-webfont.zip');
       });
     });
 
-    // Copy HTML snippet
-    $(document).on('click', '#wfCopySnippet', function () {
-      if (!wf.result) return;
-      var d = wf.result;
-      var first = d.icons[0] || 'icon-name';
-      var snippet = '<link rel="stylesheet" href="' + d.fontName + '.css">\n' +
-        '<i class="' + d.fontName + ' ' + d.fontName + '-' + first + '"></i>';
-      copyText(snippet, 'HTML snippet copied!');
+    // Code panel
+    $(document).on('click', '.wf-code-tab', function () { showCode($(this).data('wfcode')); });
+    $(document).on('click', '#wfCodeCopy', function () {
+      if (wf.result) copyText(codeText(wf.codeTab), 'Code copied');
     });
 
-    // Click font grid card → copy class name
+    // Click an icon of the generated font → its span code is shown and copied
     $(document).on('click', '.wf-icon-card[data-wfclass]', function () {
-      var cls = $(this).data('wfclass');
-      if (cls) copyText(cls, 'Copied: ' + cls);
+      if (!wf.result) return;
+      wf.pick = String($(this).data('wfname'));
+      $('#wfFontGrid .wf-icon-card').removeClass('wf-card-picked');
+      $(this).addClass('wf-card-picked');
+      if (wf.codeTab !== 'css') showCode(wf.codeTab);
+      copyText(spanCode(wf.result, wf.pick), 'Copied: ' + spanCode(wf.result, wf.pick));
     });
 
     // Add All to Library button
@@ -579,93 +848,66 @@
       SF.wfAddAllToLibrary();
     });
 
-    // Save WebFont button
-    $(document).on('click', '#wfSaveBtn', function () {
-      SF.saveWebFont();
-    });
-
     // Refresh saved webfonts
     $(document).on('click', '#refreshSavedWebfontsBtn', function () {
       SF.loadSavedWebFonts();
     });
 
-    // ── Download saved webfont as ZIP (fetches all format files from server) ──
+    // ── Saved WebFonts cards ──
+    function cardFont($el) {
+      var id = String($el.closest('.swf-card').data('id'));
+      return (wf.savedList || []).filter(function (f) { return String(f.id) === id; })[0] || null;
+    }
+    function cardVersion($el) { return Number($el.closest('.swf-card').find('.swf-ver').val()) || 0; }
+
+    $(document).on('change', '.swf-ver', function () {
+      var f = cardFont($(this));
+      if (f) $(this).closest('.swf-card').replaceWith(savedCardHtml(f, cardVersion($(this))));
+    });
+    $(document).on('click', '.swf-open', function () {
+      var f = cardFont($(this));
+      if (f) SF.openSavedWebfont(f.id, cardVersion($(this)), false);
+    });
+    $(document).on('click', '.swf-add', function () {
+      var f = cardFont($(this));
+      if (f) SF.openSavedWebfont(f.id, 0, true);
+    });
+
+    // Download a saved version as ZIP (fetches its files from the server)
     $(document).on('click', '.swf-zip-btn', function () {
       if (typeof JSZip === 'undefined') { showToast('JSZip not available'); return; }
-
-      var raw;
-      try { raw = JSON.parse(decodeURIComponent($(this).data('meta') || '{}')); } catch (e) { raw = {}; }
-      var fontName  = raw.fontName  || 'webfont';
-      var folderKey = raw.folderKey || '';
-      var isLocal   = !!raw.isLocal;
-
-      var $btn = $(this);
+      var f = cardFont($(this));
+      if (!f) return;
+      var ver = versionOf(f, cardVersion($(this)));
+      var $btn = $(this), label = $btn.html();
       $btn.prop('disabled', true).text('Zipping…');
-
-      var fontExts = ['woff2', 'woff', 'ttf', 'eot', 'svg'];
-      var otherFiles = [
-        { fname: fontName + '.css',          mime: 'text/css' },
-        { fname: fontName + '_preview.html', mime: 'text/html' }
-      ];
-
-      function buildKey(fname) {
-        return isLocal ? (folderKey + '/' + fname) : (folderKey ? folderKey + '/' + fname : fname);
-      }
-
-      function fetchFile(fname) {
-        var url = WEBFONT_BASE + '/get-webfont-file?key=' + encodeURIComponent(buildKey(fname));
-        return fetch(url).then(function (r) {
-          if (!r.ok) return null;
-          return r.arrayBuffer().then(function (buf) { return { fname: fname, buf: buf }; });
+      var names = ['woff2', 'woff', 'ttf', 'eot', 'svg', 'css'].map(function (x) { return f.fontName + '.' + x; })
+        .concat([f.fontName + '-sprite.svg', f.fontName + '_preview.html']);
+      Promise.all(names.map(function (fname) {
+        return fetch(fileUrl(ver, fname)).then(function (r) {
+          return r.ok ? r.arrayBuffer().then(function (buf) { return { fname: fname, buf: buf }; }) : null;
         }).catch(function () { return null; });
-      }
-
-      var allFiles = fontExts.map(function (ext) { return fontName + '.' + ext; })
-        .concat(otherFiles.map(function (o) { return o.fname; }));
-
-      Promise.all(allFiles.map(fetchFile)).then(function (results) {
-        var zip  = new JSZip();
-        var count = 0;
-        results.forEach(function (r) {
-          if (r && r.buf && r.buf.byteLength > 0) {
-            zip.file(r.fname, r.buf);
-            count++;
-          }
-        });
-        if (!count) {
-          showToast('No files available to zip', 3000);
-          $btn.prop('disabled', false).html(
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-            '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
-            '<polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download All (.zip)'
-          );
-          return;
-        }
-        zip.generateAsync({ type: 'blob' }).then(function (blob) {
-          dlBlob(blob, fontName + '-webfont.zip');
-          showToast('Downloaded ' + fontName + '-webfont.zip (' + count + ' files)');
-          $btn.prop('disabled', false).html(
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-            '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
-            '<polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download All (.zip)'
-          );
+      })).then(function (results) {
+        var zip = new JSZip(), count = 0;
+        results.forEach(function (r) { if (r && r.buf && r.buf.byteLength > 0) { zip.file(r.fname, r.buf); count++; } });
+        if (!count) { showToast('No files available to zip', 3000); return; }
+        return zip.generateAsync({ type: 'blob' }).then(function (blob) {
+          dlBlob(blob, f.fontName + '-v' + ver.v + '-webfont.zip');
+          showToast('Downloaded ' + f.fontName + ' v' + ver.v + ' (' + count + ' files)');
         });
       }).catch(function (err) {
         showToast('ZIP failed: ' + (err.message || 'error'), 3000);
-        $btn.prop('disabled', false).text('Download All (.zip)');
-      });
+      }).then(function () { $btn.prop('disabled', false).html(label); });
     });
 
-    // Delete saved webfont (asks Yes / No first)
+    // Delete a saved web font with all its versions (asks Yes / No first)
     $(document).on('click', '.swf-del-btn', function () {
-      var $btn = $(this);
-      var rowId = $btn.data('rowid');
-      var label = $btn.data('name') || $btn.closest('.saved-folder-card').find('.saved-folder-name').first().text() || 'this webfont';
-      if (!rowId) return;
-      SF.confirmDelete(String(label).trim(), { what: 'saved webfont' }).then(function (yes) {
+      var $btn = $(this), f = cardFont($btn);
+      if (!f) return;
+      SF.confirmDelete(f.fontName, { what: 'saved webfont', note: f.versions.length > 1 ? 'All ' + f.versions.length + ' versions are deleted.' : '' }).then(function (yes) {
         if (!yes) return;
         $btn.prop('disabled', true);
-        wfApiFetch('delete-webfont/' + rowId, { method: 'DELETE' })
+        wfApiFetch('delete-webfont/' + encodeURIComponent(f.id), { method: 'DELETE' })
           .then(function () { SF.loadSavedWebFonts(); })
           .catch(function (err) { showToast('Delete failed: ' + (err.message || ''), 3000); $btn.prop('disabled', false); });
       });
@@ -673,36 +915,66 @@
   }
 
   /**
-   * SF.loadIconsIntoWebfont(icons)
-   * Called by the Icon Library page when the user clicks "Generate Webfont".
-   * icons: Array of { name: string, svgText: string }
-   * Resets the webfont page state and pre-loads the icons exactly as if
-   * the user had dragged-and-dropped them in "Individual SVGs" mode.
+   * SF.loadIconsIntoWebfont(icons, opts)
+   * Called by the Icon Library page when the user clicks "WebFont" with icons selected.
+   * icons: Array of { name, svgText }. They replace the icons uploaded on the page before.
+   * opts.ask: ask where they go — a new font (its name) or a saved font — then carry on:
+   *   a new name → the font is created at once; a saved font → its icons are shown, the new ones marked.
    */
-  SF.loadIconsIntoWebfont = function (icons) {
+  SF.loadIconsIntoWebfont = function (icons, opts) {
     if (!Array.isArray(icons) || !icons.length) return;
-
-    // Ensure we're in files mode
-    setMode('files');
-
-    // Build fake File objects so the existing parsing pipeline can be reused.
-    // We bypass file reading and inject wf.icons directly with {name, svgText, file}.
-    var parsed = icons
-      .filter(function (ic) { return ic && ic.svgText; })
-      .map(function (ic) {
-        var cleanedName = (ic.name || 'icon')
-          .replace(/[^a-zA-Z0-9]/g, '-').toLowerCase()
-          .replace(/-+/g, '-').replace(/^-+|-+$/g, '') || 'icon';
-        // Create a minimal File-like Blob so FormData.append works during Generate
-        var blob = new Blob([ic.svgText], { type: 'image/svg+xml' });
-        var file = new File([blob], cleanedName + '.svg', { type: 'image/svg+xml' });
-        return { name: cleanedName, svgText: ic.svgText, file: file };
-      });
-
+    var parsed = icons.filter(function (ic) { return ic && ic.svgText; })
+      .map(function (ic) { return { name: cleanName(ic.name), svgText: ic.svgText }; });
     if (!parsed.length) return;
 
-    wf.icons = parsed;
-    onFilesLoaded();
+    wf.icons = [];
+    $('#wfResultSection').hide();
+    addIcons(parsed);
+    if (!opts || !opts.ask) return;
+
+    askTarget(wf.icons.length).then(function (choice) {
+      if (!choice) return;
+      if (choice.kind === 'saved') {
+        setTarget('saved');
+        loadSavedSelect(choice.id);
+        useSaved(choice.id);
+        return;
+      }
+      setTarget('new');
+      $('#wfFontName').val(choice.name);
+      $('#wfNameStatus').removeClass('err').addClass('ok').text('✓ “' + choice.name + '” is free');
+      wf.name = { ok: true, msg: '', value: choice.name };
+      refresh();
+      doGenerate();
+    });
+  };
+
+  /**
+   * Open a saved web font on the WebFont page.
+   *   add = false → preview: its icons drawn with the font, the span / CSS / sprite code, the downloads
+   *   add = true  → ready to get more icons (always the latest version)
+   */
+  SF.openSavedWebfont = function (id, version, add) {
+    showToast('Opening…', 1500);
+    return wfApiFetch('webfont/' + encodeURIComponent(id) + (!add && version ? '?v=' + version : '')).then(function (data) {
+      if (typeof SF.switchPage === 'function') SF.switchPage('webfont');
+      wf.icons = [];
+      showError('');
+      $('#wfTargetNew').removeClass('active'); $('#wfTargetSaved').addClass('active');
+      $('#wfTargetNewBody').hide(); $('#wfTargetSavedBody').show();
+      useSaved(id, data);
+      loadSavedSelect(id);
+      if (add) {
+        $('#wfResultSection').hide();
+        var el = document.getElementById('webfontPage');
+        if (el) el.scrollIntoView({ block: 'start' });
+      } else {
+        showResult(data, { fresh: false });
+      }
+    }).catch(function (err) {
+      if (SF.showToast) SF.showToast(err.message || 'Could not open the web font');
+      else showToast(err.message || 'Could not open the web font', 3000);
+    });
   };
 
   // Init via $(document).ready — all handlers are delegated so timing is safe
@@ -719,7 +991,7 @@
       return r.text().then(function (text) {
         var data = {};
         try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { message: text }; }
-        if (!r.ok) { throw new Error((data && data.message) || ('Error ' + r.status)); }
+        if (!r.ok) { throw new Error((data && (data.message || data.error)) || ('Error ' + r.status)); }
         return data;
       });
     });
@@ -741,15 +1013,9 @@
     // Build a list of { name, svgText } from the source icons.
     // For "files" mode  → wf.icons has { name, svgText }
     // For "sprite" mode → wf.icons has { name, viewBox, svgPreview }
-    var iconList = wf.icons.map(function (icon) {
-      var svgText = '';
-      if (wf.mode === 'sprite') {
-        // svgPreview is already a complete <svg> string
-        svgText = icon.svgPreview || '';
-      } else {
-        svgText = icon.svgText || '';
-      }
-      return { name: icon.name, svgText: svgText };
+    // every icon of the font shown: the ones it had and the ones just added
+    var iconList = (wf.result.sources || []).map(function (icon) {
+      return { name: icon.name, svgText: icon.svg || '' };
     }).filter(function (item) {
       return !!item.svgText;
     });
@@ -826,124 +1092,18 @@
     runNext(0);
   };
 
-  // ── Save WebFont ──────────────────────────────────────────────────────────
-
- SF.saveWebFont = function () {
-
-  if (!wf.result) {
-    return;
-  }
-
-  var $btn = $('#wfSaveBtn');
-  var $status = $('#wfSaveStatus');
-
-  $btn
-    .prop('disabled', true)
-    .addClass('saving');
-
-  $status
-    .removeClass('ok err')
-    .text('Saving…');
-
-
-  /*
-   * Existing generated webfont result
-   */
-  var fontName =
-    wf.result.fontName;
-
-  var fonts =
-    wf.result.fonts;
-
-  var css =
-    wf.result.css;
-
-  var previewHtml =
-    wf.result.previewHtml;
-
-
-  /*
-   * Send existing generated files
-   * to Catalyst Function.
-   */
-  wfApiFetch('save-webfont', {
-
-    method: 'POST',
-
-    body: JSON.stringify({
-
-      fontName: fontName,
-
-      fonts: fonts,
-
-      css: css,
-
-      previewHtml: previewHtml
-
-    })
-
-  })
-
-  .then(function (result) {
-
-    console.log(
-      'Webfont saved:',
-      result
-    );
-
-
-    $status
-      .addClass('ok')
-      .text('Saved!');
-
-
-    /*
-     * Refresh Saved Webfonts menu
-     * (both camelCase variants for safety)
-     */
-    if (typeof SF.loadSavedWebFonts === 'function') {
-      SF.loadSavedWebFonts();
-    } else if (typeof SF.loadSavedWebfonts === 'function') {
-      SF.loadSavedWebfonts();
-    }
-
-
-    setTimeout(function () {
-
-      $status.text('');
-
-    }, 3000);
-
-  })
-
-  .catch(function (err) {
-
-    console.error(
-      'Webfont save failed:',
-      err
-    );
-
-
-    $status
-      .addClass('err')
-      .text(
-        err.message ||
-        'Save failed'
-      );
-
-  })
-
-  .finally(function () {
-
-    $btn
-      .prop('disabled', false)
-      .removeClass('saving');
-
-  });
-
-};
-
   // ── Saved WebFonts page ───────────────────────────────────────────────────
+
+  function versionOf(f, v) {
+    return (f.versions || []).filter(function (x) { return x.v === (v || f.version); })[0] || (f.versions || [])[0] || { v: 1, folderKey: f.folderKey };
+  }
+  function fileUrl(ver, fname) {
+    return WEBFONT_BASE + '/get-webfont-file?key=' + encodeURIComponent(ver.folderKey + '/' + fname);
+  }
+  function when(ts) {
+    var d = ts ? new Date(isNaN(Number(ts)) ? ts : Number(ts)) : null;
+    return d && !isNaN(d) ? d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  }
 
   SF.loadSavedWebFonts = function () {
     var $list = $('#savedWebfontsList');
@@ -969,12 +1129,69 @@
     wfApiFetch('list-webfonts').then(function (data) {
       SF.renderSavedWebFonts(data.fonts || []);
     }).catch(function (err) {
-      $list.html('<div class="empty-state"><span>Error: ' + (err.message || 'Could not load') + '</span></div>');
+      $list.html('<div class="empty-state"><span>Error: ' + esc(err.message || 'Could not load') + '</span></div>');
     });
   };
 
+  var ICON_DL = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+
+  // One saved font, showing version `v` (the latest when not given).
+  function savedCardHtml(f, v) {
+    var ver = versionOf(f, v), name = f.fontName;
+    var chips = [['woff2', 'WOFF2'], ['woff', 'WOFF'], ['ttf', 'TTF'], ['eot', 'EOT'], ['svg', 'SVG font'], ['css', 'CSS'], ['sprite', 'Sprite'], ['html', 'Preview page']]
+      .filter(function (c) { return c[0] !== 'sprite' || ver.iconCount != null; }) // fonts saved before sprites existed have none
+      .map(function (c) {
+        var fname = c[0] === 'html' ? name + '_preview.html' : c[0] === 'sprite' ? name + '-sprite.svg' : name + '.' + c[0];
+        return '<a class="swf-dl-chip" href="' + fileUrl(ver, fname) + '" download="' + esc(fname) + '" title="Download ' + esc(fname) + '">' + c[1] + '</a>';
+      }).join('');
+    var versions = (f.versions || []).map(function (x) {
+      return '<option value="' + x.v + '"' + (x.v === ver.v ? ' selected' : '') + '>v' + x.v + (x.v === f.version ? ' (latest)' : '') +
+        (x.iconCount != null ? ' — ' + plural(x.iconCount, 'icon') : '') + '</option>';
+    }).join('');
+    var info = [];
+    if (ver.iconCount != null) info.push(plural(ver.iconCount, 'icon') + (ver.added != null && ver.v > 1 ? ' (' + ver.added + ' added in v' + ver.v + ')' : ''));
+    if (f.ownerName) info.push('created by ' + esc(f.ownerName));
+    if (ver.by && ver.v > 1) info.push('v' + ver.v + ' by ' + esc(ver.by));
+    var date = when(ver.ts || f.savedAt);
+    if (date) info.push(date);
+
+    return (
+      '<div class="saved-folder-card swf-card" data-id="' + esc(f.id) + '">' +
+        '<div class="saved-folder-header">' +
+          '<div class="saved-folder-icon">' +
+            '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+              '<polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/>' +
+            '</svg>' +
+          '</div>' +
+          '<div class="saved-folder-meta">' +
+            '<span class="saved-folder-name">' + esc(name) + '</span>' +
+            '<span class="saved-folder-badge">v' + ver.v + '</span>' +
+            '<span class="saved-folder-date">' + info.join(' · ') + '</span>' +
+          '</div>' +
+          '<div class="saved-folder-actions">' +
+            ((f.versions || []).length > 1 ? '<select class="swf-ver" title="Version" aria-label="Version of ' + esc(name) + '">' + versions + '</select>' : '') +
+            (f.canEdit ? '<button class="saved-delete-btn swf-del-btn" title="Delete this web font" aria-label="Delete ' + esc(name) + '">' +
+              '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
+                '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
+                '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/>' +
+              '</svg></button>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="swf-main-acts">' +
+          '<button type="button" class="swf-act swf-open" title="Show the icons, the span code and the CSS">' +
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg> Preview</button>' +
+          (f.canEdit ? '<button type="button" class="swf-act swf-add" title="Add icons to this web font; saved as the next version">' +
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> Add icons</button>' : '') +
+          '<button type="button" class="swf-zip-btn" title="Download every file of this version as one ZIP">' + ICON_DL + ' Download All (.zip)</button>' +
+        '</div>' +
+        '<div class="swf-dl-group">' + chips + '</div>' +
+      '</div>'
+    );
+  }
+
   SF.renderSavedWebFonts = function (fonts) {
     var $list = $('#savedWebfontsList');
+    wf.savedList = fonts || [];
     if (!$list.length) { return; }
     if (!fonts || !fonts.length) {
       $list.html(
@@ -984,110 +1201,12 @@
             '<line x1="9" y1="20" x2="15" y2="20"/>' +
             '<line x1="12" y1="4" x2="12" y2="20"/>' +
           '</svg>' +
-          '<p>No saved WebFonts yet.<br>Generate a font and click <strong>"Save WebFont"</strong> to store it here.</p>' +
+          '<p>No saved WebFonts yet.<br>Every font you generate on the <strong>SVG to WebFont</strong> page is saved here.</p>' +
         '</div>'
       );
       return;
     }
-
-    var html = fonts.map(function (f) {
-      // Date: prefer savedAt ISO string, fall back to ts milliseconds
-      var dateObj  = f.savedAt ? new Date(f.savedAt) : (f.ts ? new Date(Number(f.ts)) : null);
-      var dateStr  = dateObj ? dateObj.toLocaleDateString() : '';
-      var timeStr  = dateObj ? dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-      var name     = f.fontName;
-
-      // Stratus bucket folder path shown as breadcrumb
-      var bucketPath = f.folderKey || ('webfonts/' + f.id);
-      var isLocal    = String(f.folderKey || '').startsWith('local:');
-
-      function dlUrl(fname) {
-        var key = isLocal
-          ? (f.folderKey + '/' + fname)
-          : (f.folderKey ? f.folderKey + '/' + fname : '');
-        return WEBFONT_BASE + '/get-webfont-file?key=' + encodeURIComponent(key);
-      }
-
-      var formats = [
-        { ext: 'woff2', label: 'WOFF2' },
-        { ext: 'woff',  label: 'WOFF'  },
-        { ext: 'ttf',   label: 'TTF'   },
-        { ext: 'eot',   label: 'EOT'   },
-        { ext: 'svg',   label: 'SVG'   },
-        { ext: 'css',   label: 'CSS'   },
-        { ext: 'html',  label: 'Preview' }
-      ];
-
-      var chips = formats.map(function (fmt) {
-        var fname = fmt.ext === 'html' ? name + '_preview.html' : name + '.' + fmt.ext;
-        return '<a class="swf-dl-chip" href="' + dlUrl(fname) + '" download="' + fname + '" title="Download ' + fname + '">' + fmt.label + '</a>';
-      }).join('');
-
-      // Build a data attribute with all download keys for the ZIP button
-      var zipMeta = encodeURIComponent(JSON.stringify({
-        fontName: name,
-        folderKey: f.folderKey || '',
-        isLocal: isLocal,
-        id: f.id
-      }));
-
-      return (
-        '<div class="saved-folder-card">' +
-          '<div class="saved-folder-header">' +
-            '<div class="saved-folder-icon">' +
-              '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-                '<polyline points="4 7 4 4 20 4 20 7"/>' +
-                '<line x1="9" y1="20" x2="15" y2="20"/>' +
-                '<line x1="12" y1="4" x2="12" y2="20"/>' +
-              '</svg>' +
-            '</div>' +
-            '<div class="saved-folder-meta">' +
-              '<span class="saved-folder-name">' + $('<span>').text(name).html() + '</span>' +
-              (isLocal
-                ? '<span class="saved-folder-badge saved-folder-badge--local">Local</span>'
-                : '<span class="saved-folder-badge">Stratus</span>') +
-              '<span class="saved-folder-path" title="Bucket folder: ' + bucketPath + '">' +
-                '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:middle;opacity:.5">' +
-                  '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>' +
-                  '<polyline points="9 22 9 12 15 12 15 22"/>' +
-                '</svg> ' +
-                '<code style="font-size:10px;opacity:.7">' + $('<span>').text(bucketPath).html() + '</code>' +
-              '</span>' +
-              '<span class="saved-folder-date">' + dateStr + (timeStr ? ' &nbsp;' + timeStr : '') + '</span>' +
-            '</div>' +
-            '<div class="saved-folder-actions">' +
-              '<button class="saved-delete-btn swf-del-btn" data-rowid="' + f.id + '" data-name="' + $('<span>').text(name).html().replace(/"/g, '&quot;') + '" title="Delete">' +
-                '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-                  '<polyline points="3 6 5 6 21 6"/>' +
-                  '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
-                  '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/>' +
-                '</svg>' +
-              '</button>' +
-            '</div>' +
-          '</div>' +
-          '<div class="swf-bucket-path">' +
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="opacity:.45">' +
-              '<ellipse cx="12" cy="5" rx="9" ry="3"/>' +
-              '<path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>' +
-              '<path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>' +
-            '</svg>' +
-            '<span>' + $('<span>').text(bucketPath).html() + '</span>' +
-          '</div>' +
-          '<div class="swf-dl-group">' + chips +
-            '<button class="swf-zip-btn" data-meta="' + zipMeta + '" title="Download all formats as a single ZIP">' +
-              '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' +
-                '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
-                '<polyline points="7 10 12 15 17 10"/>' +
-                '<line x1="12" y1="15" x2="12" y2="3"/>' +
-              '</svg>' +
-              ' Download All (.zip)' +
-            '</button>' +
-          '</div>' +
-        '</div>'
-      );
-    }).join('');
-
-    $list.html(html);
+    $list.html(fonts.map(function (f) { return savedCardHtml(f, 0); }).join(''));
   };
 
 }(window.SpriteForge || {}, window.jQuery));
