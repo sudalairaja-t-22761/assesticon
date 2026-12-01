@@ -56,6 +56,13 @@
           </svg>
           SVG Sprite
         </button>
+        <button type="button" class="wf-mode-btn wf-pick-open" id="wfPickLibrary" title="Pick mock verified and master verified icons from the Icon Library">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
+            <line x1="17.5" y1="14.5" x2="17.5" y2="20.5"/><line x1="14.5" y1="17.5" x2="20.5" y2="17.5"/>
+          </svg>
+          Select from Library
+        </button>
       </div>
 
       <!-- Drop zone -->
@@ -122,6 +129,32 @@
           <span class="wf-spinner"></span>
           <span id="wfGenLabel">Generate &amp; save</span>
         </button>
+      </div>
+
+      <!-- Stroke width: a font cannot stroke, so stroke icons go in as outlines at the width chosen here -->
+      <div class="wf-stroke" id="wfStrokeBox" style="display:none">
+        <div class="wf-stroke-row">
+          <span class="wf-stroke-label">Stroke width — all icons</span>
+          <div class="wf-stroke-opts" id="wfStrokeAll" role="radiogroup" aria-label="Stroke width for all icons">
+            <button type="button" role="radio" data-sw="">As drawn</button>
+            <button type="button" role="radio" data-sw="1">1</button>
+            <button type="button" role="radio" data-sw="1.5">1.5</button>
+            <button type="button" role="radio" data-sw="2">2</button>
+            <input type="number" id="wfStrokeAllNum" min="0.1" max="20" step="0.1" placeholder="Other" aria-label="Other stroke width for all icons">
+          </div>
+          <span class="wf-stroke-note" id="wfStrokeNote"></span>
+        </div>
+        <div class="wf-stroke-row">
+          <span class="wf-stroke-label">One icon: <b id="wfStrokeOneName">click an icon below</b></span>
+          <div class="wf-stroke-opts" id="wfStrokeOne" role="radiogroup" aria-label="Stroke width for the chosen icon">
+            <button type="button" role="radio" data-sw="">Same as all</button>
+            <button type="button" role="radio" data-sw="1">1</button>
+            <button type="button" role="radio" data-sw="1.5">1.5</button>
+            <button type="button" role="radio" data-sw="2">2</button>
+            <input type="number" id="wfStrokeOneNum" min="0.1" max="20" step="0.1" placeholder="Other" aria-label="Other stroke width for the chosen icon">
+          </div>
+          <span class="wf-stroke-note" id="wfStrokeOneNote"></span>
+        </div>
       </div>
 
       <!-- Icons: what the chosen saved font holds, and what was uploaded -->

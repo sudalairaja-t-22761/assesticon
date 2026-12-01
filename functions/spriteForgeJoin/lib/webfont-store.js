@@ -6,7 +6,8 @@
  *   webfonts/<id>/v<N>/<name>.woff2 … .css    the font files of that version
  *   webfonts/<id>/v<N>/<name>_preview.html
  *   webfonts/<id>/v<N>/<name>-sprite.svg      symbol sprite of the same icons
- *   webfonts/<id>/v<N>/icons.json             [{ name, cp, svg }] — the source drawing and the code of every icon
+ *   webfonts/<id>/v<N>/icons.json             [{ name, cp, svg, sw? }] — the source drawing and the code of every icon
+ *                                             (sw: a stroke width for this icon alone; the font-wide one is entry.stroke)
  *
  * icons.json is what lets a font get more icons later: the font is rebuilt from the stored drawings plus the new
  * ones. An icon keeps its code (cp) for ever; new icons get the next free codes, so CSS already in use stays right.
@@ -28,7 +29,7 @@ const XLINK_NS = NS.XLINK;
 
 const INDEX_KEY = "webfonts/_index.json";
 const FIRST_CODE = 0xe001;
-const MAX_ICONS = 500;
+const MAX_ICONS = 2000;
 const FONT_EXTS = ["woff2", "woff", "ttf", "eot", "svg"];
 const MIMES = {
     woff2: "font/woff2", woff: "font/woff", ttf: "font/ttf", eot: "application/vnd.ms-fontobject", svg: "image/svg+xml",
@@ -200,4 +201,28 @@ function buildSprite(icons) {
     return `<svg xmlns="${SVG_NS}" xmlns:xlink="${XLINK_NS}" style="display:none">\n${symbols.join("\n")}\n</svg>\n`;
 }
 
-module.exports = { createStore, findByName, findById, buildFont, buildSprite, recoverIcons, normalize, FIRST_CODE, MAX_ICONS, FONT_EXTS, MIMES, INDEX_KEY, SVG_NS, XLINK_NS };
+/**
+ * A key for what an icon LOOKS like, whatever it is called: its viewBox and the geometry of every drawn shape
+ * (numbers rounded, spacing ignored; clip frames and definitions left out). Two icons with the same key are the
+ * same drawing. "" when nothing can be read.
+ */
+const GEOMETRY = ["d", "points", "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "x1", "y1", "x2", "y2", "transform"];
+const flat = (v) => String(v).replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi, (n) => (Math.round(parseFloat(n) * 100) / 100) + " ").replace(/[\s,]+/g, " ").trim();
+function drawKey(svgText) {
+    try {
+        const $ = cheerio.load(String(svgText || "").replace(/^<\?xml[^?]*\?>\s*/i, ""), { xmlMode: true });
+        const $svg = $("svg").first();
+        if (!$svg.length) return "";
+        const parts = [];
+        $svg.find("path, rect, circle, ellipse, polygon, polyline, line").each((_, el) => {
+            if ($(el).closest("clipPath, mask, defs").length) return;
+            const geo = GEOMETRY.filter(a => $(el).attr(a) != null).map(a => a + "=" + flat($(el).attr(a))).join(";");
+            if (geo) parts.push(el.name + ":" + geo);
+        });
+        if (!parts.length) return "";
+        const vb = $svg.attr("viewBox") || `0 0 ${parseFloat($svg.attr("width")) || 24} ${parseFloat($svg.attr("height")) || 24}`;
+        return flat(vb) + "|" + parts.join("|");
+    } catch (_) { return ""; }
+}
+
+module.exports = { drawKey, createStore, findByName, findById, buildFont, buildSprite, recoverIcons, normalize, FIRST_CODE, MAX_ICONS, FONT_EXTS, MIMES, INDEX_KEY, SVG_NS, XLINK_NS };

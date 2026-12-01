@@ -26,6 +26,11 @@
     savedList: [],
     fontName: 'iconfont',
     result: null,         // the font on show: a generate result, or a saved font opened for preview
+    stroke: null,         // stroke width for every icon drawn with strokes (null = as drawn)
+    strokeSaved: null,    // … as the chosen saved font has it
+    iconStroke: {},       // { name: width } — a stroke width for single icons
+    iconStrokeSaved: {},
+    sel: '',              // the icon chosen for "one icon" stroke width
     pick: '',             // the icon whose code the code panel shows
     codeTab: 'span',
     busy: false
@@ -267,15 +272,141 @@
 
   // The uploaded icons that are not in the chosen saved font yet — the ones Generate will add.
   function baseNames() { var m = {}; wf.base.forEach(function (ic) { m[ic.name] = true; }); return m; }
-  function newIcons() { var have = baseNames(); return wf.icons.filter(function (ic) { return !have[ic.name]; }); }
+
+  // What an icon LOOKS like, whatever it is called: its viewBox and the geometry of every drawn shape (numbers
+  // rounded, spacing ignored, clip frames left out). Two icons with the same key are the same drawing.
+  var GEOMETRY = ['d', 'points', 'x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry', 'x1', 'y1', 'x2', 'y2', 'transform'];
+  var _keys = {};
+  function flat(v) {
+    return String(v).replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi, function (n) { return (Math.round(parseFloat(n) * 100) / 100) + ' '; })
+      .replace(/[\s,]+/g, ' ').trim();
+  }
+  function drawKey(svgText) {
+    if (!svgText) return '';
+    if (_keys[svgText] !== undefined) return _keys[svgText];
+    var key = '';
+    try {
+      var svg = new DOMParser().parseFromString(svgText, 'image/svg+xml').documentElement;
+      if (svg && String(svg.nodeName).toLowerCase() === 'svg') {
+        var parts = [];
+        Array.prototype.forEach.call(svg.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line'), function (el) {
+          if (el.closest('clipPath, mask, defs')) return;
+          var geo = GEOMETRY.filter(function (a) { return el.getAttribute(a) != null; })
+            .map(function (a) { return a + '=' + flat(el.getAttribute(a)); }).join(';');
+          if (geo) parts.push(el.nodeName + ':' + geo);
+        });
+        if (parts.length) key = flat(parseSvgViewBox(svg)) + '|' + parts.join('|');
+      }
+    } catch (e) { key = ''; }
+    _keys[svgText] = key;
+    return key;
+  }
+
+  // Every uploaded icon with the reason it will NOT be added, if any: its name is in the font already, or it is the
+  // same drawing as an icon of the font or as an earlier upload. `drawn` maps a drawing to the name that has it.
+  function classify() {
+    var have = baseNames(), drawn = {};
+    wf.base.forEach(function (ic) { var k = drawKey(ic.svgText); if (k && !drawn[k]) drawn[k] = ic.name; });
+    var rows = wf.icons.map(function (ic) {
+      if (have[ic.name]) return { icon: ic, skip: 'already in font' };
+      var k = drawKey(ic.svgText);
+      if (k && drawn[k]) return { icon: ic, skip: 'same drawing as ' + drawn[k] };
+      if (k) drawn[k] = ic.name;
+      return { icon: ic, skip: '' };
+    });
+    return { rows: rows, drawn: drawn };
+  }
+  function newIcons() {
+    return classify().rows.filter(function (r) { return !r.skip; }).map(function (r) { return r.icon; });
+  }
+
+  // ── Stroke width ─────────────────────────────────────────────────────────
+  // A font cannot stroke: an icon drawn with strokes goes in as the outline of its strokes. The width is the one
+  // chosen for that icon, else the one chosen for all icons, else the width the icon was drawn with.
+
+  var _strokes = {};
+  function hasStroke(svgText) {
+    if (!svgText) return false;
+    if (_strokes[svgText] === undefined) {
+      _strokes[svgText] = /\bstroke\s*[=:]\s*["']?\s*(?!none\b|transparent\b)[#a-z]/i.test(svgText);
+    }
+    return _strokes[svgText];
+  }
+  function widthOf(v) {
+    var n = parseFloat(v);
+    return isFinite(n) && n >= 0.1 && n <= 20 ? Math.round(n * 100) / 100 : null;
+  }
+  function widthFor(name) { return wf.iconStroke[name] != null ? wf.iconStroke[name] : wf.stroke; }
+  function strokeIcons() {
+    var skip = {};
+    classify().rows.forEach(function (r) { if (r.skip) skip[r.icon.name] = true; });
+    return wf.base.concat(wf.icons.filter(function (ic) { return !skip[ic.name]; })).filter(function (ic) { return hasStroke(ic.svgText); });
+  }
+  function iconByName(name) {
+    return wf.base.concat(wf.icons).filter(function (ic) { return ic.name === name; })[0] || null;
+  }
+  // Is the stroke choice different from what the saved font has?
+  function strokeDirty() {
+    if (wf.stroke !== wf.strokeSaved) return true;
+    return wf.base.some(function (ic) {
+      var a = wf.iconStroke[ic.name], b = wf.iconStrokeSaved[ic.name];
+      return (a != null ? a : null) !== (b != null ? b : null);
+    });
+  }
+  // The drawing as it will look at the chosen width.
+  function svgAtWidth(icon) {
+    var w = widthFor(icon.name);
+    if (w == null || !hasStroke(icon.svgText)) return icon.svgText;
+    return String(icon.svgText).replace(/<\/svg>\s*$/i, '<style>*{stroke-width:' + w + ' !important}</style></svg>');
+  }
+
+  function renderStrokeBox() {
+    var t = wf.target, list = strokeIcons();
+    var canSet = t.kind === 'new' || (!!t.id && !t.loading && t.canEdit && !t.old);
+    $('#wfStrokeBox').toggle(canSet && list.length > 0);
+    if (!canSet || !list.length) return;
+    var mark = function ($box, val) {
+      var preset = false;
+      $box.find('[data-sw]').each(function () {
+        var v = $(this).attr('data-sw') === '' ? null : parseFloat($(this).attr('data-sw'));
+        var on = v === val;
+        if (on) preset = true;
+        $(this).toggleClass('active', on).attr('aria-checked', on ? 'true' : 'false');
+      });
+      var $num = $box.find('input');
+      if (!$num.is(':focus')) $num.val(preset || val == null ? '' : val);
+      $num.toggleClass('active', !preset && val != null);
+    };
+    mark($('#wfStrokeAll'), wf.stroke);
+    var own = Object.keys(wf.iconStroke).filter(function (n) { return wf.iconStroke[n] != null && iconByName(n); }).length;
+    $('#wfStrokeNote').text(plural(list.length, 'icon') + ' drawn with strokes' + (own ? ', ' + own + ' with a width of ' + (own === 1 ? 'its' : 'their') + ' own' : '') +
+      (t.kind === 'saved' && strokeDirty() ? ' — not saved yet' : ''));
+
+    var one = wf.sel ? iconByName(wf.sel) : null;
+    var usable = !!one && hasStroke(one.svgText);
+    $('#wfStrokeOneName').text(one ? one.name : 'click an icon below');
+    $('#wfStrokeOne').toggleClass('is-off', !usable).find('button, input').prop('disabled', !usable);
+    $('#wfStrokeOneNote').text(one && !usable ? 'This icon has no stroke — it is filled shapes, so there is no width to change.' : '');
+    mark($('#wfStrokeOne'), usable && wf.iconStroke[one.name] != null ? wf.iconStroke[one.name] : null);
+  }
+
+  function setStrokeAll(v) { wf.stroke = v; refresh(); }
+  function setStrokeOne(v) {
+    if (!wf.sel) return;
+    if (v == null) delete wf.iconStroke[wf.sel]; else wf.iconStroke[wf.sel] = v;
+    refresh();
+  }
 
   // ── Icon preview: what is in the font already, and what will be added ────
 
-  function iconCard(icon, cls, note) {
-    return '<div class="wf-icon-card ' + (cls || '') + '"' + (note ? ' title="' + esc(note) + '"' : '') + '>' +
-      '<div class="wf-icon-card-preview"><img src="' + svgSrc(icon.svgText) + '" width="40" height="40" alt="" loading="lazy"></div>' +
+  function iconCard(icon, cls, note, fixed) {
+    var own = !fixed && wf.iconStroke[icon.name] != null && hasStroke(icon.svgText);
+    return '<div class="wf-icon-card ' + (cls || '') + (!fixed && icon.name === wf.sel ? ' wf-card-sel' : '') + '"' +
+      (fixed ? '' : ' data-wfsel="' + esc(icon.name) + '"') + (note ? ' title="' + esc(note) + '"' : '') + '>' +
+      '<div class="wf-icon-card-preview"><img src="' + svgSrc(fixed ? icon.svgText : svgAtWidth(icon)) + '" width="40" height="40" alt="" loading="lazy"></div>' +
       '<span class="wf-icon-card-name" title="' + esc(icon.name) + '">' + esc(icon.name) + '</span>' +
       (note ? '<span class="wf-icon-card-note">' + esc(note) + '</span>' : '') +
+      (own ? '<span class="wf-card-sw" title="This icon has its own stroke width">' + wf.iconStroke[icon.name] + '</span>' : '') +
     '</div>';
   }
 
@@ -286,16 +417,20 @@
     $('#wfBaseCount').text('(' + wf.base.length + ')');
     $('#wfBaseGrid').html(wf.base.map(function (ic) { return iconCard(ic, 'wf-card-base'); }).join(''));
 
-    var fresh = 0;
-    $('#wfPreviewGrid').html(wf.icons.map(function (ic) {
-      if (have[ic.name]) return iconCard(ic, 'wf-card-skip', 'already in font — skipped');
+    var rows = classify().rows, fresh = 0, byName = 0, byLook = 0;
+    $('#wfPreviewGrid').html(rows.map(function (r) {
+      if (r.skip) {
+        if (r.skip === 'already in font') byName++; else byLook++;
+        return iconCard(r.icon, 'wf-card-skip', r.skip + ' — skipped', true);
+      }
       fresh++;
-      return iconCard(ic, saved ? 'wf-card-new' : '');
+      return iconCard(r.icon, saved ? 'wf-card-new' : '');
     }).join(''));
-    var skipped = wf.icons.length - fresh;
-    $('#wfNewTitleText').text(saved
-      ? 'New icons (' + fresh + ')' + (skipped ? ' — ' + plural(skipped, 'icon') + ' already in the font, skipped' : '')
-      : 'Icon Preview (' + wf.icons.length + ')');
+    var notes = [];
+    if (byName) notes.push(plural(byName, 'icon') + ' already in the font');
+    if (byLook) notes.push(plural(byLook, 'duplicate drawing'));
+    $('#wfNewTitleText').text((saved ? 'New icons (' + fresh + ')' : 'Icon Preview (' + fresh + ')') +
+      (notes.length ? ' — ' + notes.join(', ') + ' skipped' : ''));
     $('#wfNewBlock').toggle(wf.icons.length > 0);
     $('#wfPreviewSection').toggle(wf.icons.length > 0 || (saved && wf.base.length > 0));
   }
@@ -304,6 +439,7 @@
 
   function refresh() {
     var n = wf.icons.length, add = newIcons().length, t = wf.target;
+    _keys = wf.icons.length || wf.base.length ? _keys : {};
     $('#wfDzIdle').toggle(!n);
     $('#wfDropStatus').toggle(!!n);
     $('#wfDropCountText').text(plural(n, 'icon') + ' loaded');
@@ -311,22 +447,26 @@
 
     var ok, label, hint = '';
     if (t.kind === 'saved') {
-      label = add ? 'Add ' + plural(add, 'icon') + ' & save v' + ((t.version || 0) + 1) : 'Add icons & save';
+      var dirty = !!t.id && !t.loading && strokeDirty();
+      label = add ? 'Add ' + plural(add, 'icon') + ' & save v' + ((t.version || 0) + 1)
+        : dirty ? 'Save stroke width as v' + ((t.version || 0) + 1) : 'Add icons & save';
       if (!t.id) hint = 'Choose a saved web font';
       else if (t.loading) hint = 'Reading the icons of ' + t.fontName + '…';
       else if (!t.canEdit) hint = 'Only ' + (t.ownerName || 'the person who created it') + ' or an admin can add icons to ' + t.fontName;
       else if (t.old) hint = 'This is v' + t.shown + ', an older version. Icons are added to the latest version (v' + t.version + ').';
-      else if (!n) hint = t.fontName + ' has ' + plural(wf.base.length, 'icon') + '. Upload SVGs or a sprite to add more.';
-      else if (!add) hint = 'Every uploaded icon is already in ' + t.fontName + ' — nothing new to add.';
-      ok = !!t.id && !t.loading && t.canEdit && !t.old && add > 0;
+      else if (!n && !dirty) hint = t.fontName + ' has ' + plural(wf.base.length, 'icon') + '. Upload SVGs or a sprite to add more.';
+      else if (!add && !dirty) hint = 'Every uploaded icon is already in ' + t.fontName + ' — nothing new to add.';
+      ok = !!t.id && !t.loading && t.canEdit && !t.old && (add > 0 || dirty);
     } else {
       label = 'Generate & save';
-      ok = n > 0 && wf.name.ok;
+      ok = add > 0 && wf.name.ok;
       if (n && !wf.name.ok) hint = wf.name.msg || 'Give the web font a name';
     }
     $('#wfGenLabel').text(label);
     $('#wfGenerateBtn').prop('disabled', !ok || wf.busy);
     $('#wfTargetHint').text(hint).toggle(!!hint);
+    if (wf.sel && !iconByName(wf.sel)) wf.sel = '';
+    renderStrokeBox();
     renderPreviewGrid();
   }
 
@@ -365,6 +505,8 @@
   function setTarget(kind) {
     wf.target = { kind: kind };
     wf.base = [];
+    wf.stroke = wf.strokeSaved = null;
+    wf.iconStroke = {}; wf.iconStrokeSaved = {};
     $('#wfTargetNew').toggleClass('active', kind === 'new');
     $('#wfTargetSaved').toggleClass('active', kind === 'saved');
     $('#wfTargetNewBody').toggle(kind === 'new');
@@ -396,6 +538,13 @@
     var apply = function (d) {
       var s = d.saved || {};
       wf.base = (d.sources || []).map(function (ic) { return { name: ic.name, svgText: ic.svg }; });
+      // the stroke widths the font was saved with; widths already chosen for icons still waiting to be added stay
+      var keep = {};
+      wf.icons.forEach(function (ic) { if (wf.iconStroke[ic.name] != null) keep[ic.name] = wf.iconStroke[ic.name]; });
+      wf.stroke = wf.strokeSaved = d.stroke != null ? d.stroke : null;
+      wf.iconStrokeSaved = {};
+      (d.sources || []).forEach(function (ic) { if (ic.sw != null) wf.iconStrokeSaved[ic.name] = ic.sw; });
+      wf.iconStroke = $.extend(keep, wf.iconStrokeSaved);
       wf.target = {
         kind: 'saved', id: s.id, fontName: d.fontName, version: s.version, shown: d.version,
         old: d.version !== s.version, canEdit: !!s.canEdit, ownerName: s.ownerName || ''
@@ -551,16 +700,22 @@
 
   function doGenerate() {
     var t = wf.target;
-    var send = t.kind === 'saved' ? newIcons() : wf.icons.slice();
-    if (!send.length) return;
+    var send = newIcons();
+    if (!send.length && !(t.kind === 'saved' && strokeDirty())) return;
 
     var fd = new FormData();
     fd.append('mode', 'files');
     if (t.kind === 'saved') fd.append('baseId', t.id);
     else fd.append('fontName', wf.name.value || $.trim($('#wfFontName').val()));
-    send.forEach(function (icon) {
-      fd.append('files', new Blob([icon.svgText], { type: 'image/svg+xml' }), icon.name + '.svg');
-    });
+    // every icon in ONE field: hundreds of separate files in a request are refused by the server
+    fd.append('icons', JSON.stringify(send.map(function (icon) { return { name: icon.name, svg: icon.svgText }; })));
+    // stroke widths: for all icons, and for single icons (null takes an icon's own width away again)
+    fd.append('stroke', wf.stroke == null ? '' : String(wf.stroke));
+    var widths = {}, going = {};
+    wf.base.concat(send).forEach(function (ic) { going[ic.name] = true; });
+    Object.keys(wf.iconStrokeSaved).forEach(function (n) { if (going[n]) widths[n] = null; });
+    Object.keys(wf.iconStroke).forEach(function (n) { if (going[n] && wf.iconStroke[n] != null) widths[n] = wf.iconStroke[n]; });
+    fd.append('iconStroke', JSON.stringify(widths));
 
     wf.busy = true;
     $('#wfGenerateBtn').prop('disabled', true).addClass('loading');
@@ -570,7 +725,14 @@
 
     fetch(WEBFONT_API, { method: 'POST', body: fd, headers: sessionHeaders() })
       .then(function (res) {
-        return res.json().then(function (data) {
+        return res.text().then(function (text) {
+          var data = null;
+          try { data = JSON.parse(text); } catch (e) { data = null; }
+          if (!data) {
+            // not our own answer: the request did not reach the tool's code (too large, or it took too long)
+            throw new Error(res.status === 413 ? 'This is too much for one request. Add the icons in smaller groups.'
+              : 'The server could not finish this request (status ' + res.status + '). Try again, or add the icons in smaller groups.');
+          }
           if (!res.ok) throw new Error(data.error || ('Server error ' + res.status));
           return data;
         });
@@ -581,7 +743,12 @@
         // the font now holds these icons: it becomes the target, so more icons can follow
         var svgOf = {};
         wf.base.concat(wf.icons).forEach(function (ic) { if (!svgOf[ic.name]) svgOf[ic.name] = ic.svgText; });
-        data.sources = data.icons.map(function (n) { return { name: n, svg: svgOf[n] || '' }; });
+        var own = data.iconStroke || {};
+        data.sources = data.icons.map(function (n) {
+          var src = { name: n, svg: svgOf[n] || '' };
+          if (own[n] != null) src.sw = own[n];
+          return src;
+        });
         data.version = data.saved.version;
         wf.icons = [];
         $('#wfTargetNew').removeClass('active'); $('#wfTargetSaved').addClass('active');
@@ -607,10 +774,12 @@
     var s = data.saved || {}, parts = [];
     if (opts && opts.fresh) {
       var added = (data.added || []).length;
-      parts.push('<b>Saved as ' + esc(data.fontName) + ' v' + s.version + '</b> — ' + plural(added, 'icon') + ' added, ' + plural(data.icons.length, 'icon') + ' in the font.');
+      parts.push('<b>Saved as ' + esc(data.fontName) + ' v' + s.version + '</b> — ' +
+        (added ? plural(added, 'icon') + ' added, ' : 'stroke width changed, ') + plural(data.icons.length, 'icon') + ' in the font.');
       var skip = data.skipped || [], fail = data.failed || [];
-      if (skip.length) parts.push(plural(skip.length, 'icon') + ' skipped (already in the font): ' + esc(skip.slice(0, 8).map(function (x) { return x.name; }).join(', ')) + (skip.length > 8 ? '…' : ''));
-      if (fail.length) parts.push('<span class="wf-note-warn">' + plural(fail.length, 'icon') + ' left out — no filled shape, so it cannot be drawn in a font: ' + esc(fail.map(function (x) { return x.name; }).join(', ')) + '</span>');
+      if (s.version === 1 && !s.shared) parts.push('It is private: only you and admins see it. Use <b>Share</b> on the Saved WebFonts page to share it with all users or with specific users.');
+      if (skip.length) parts.push(plural(skip.length, 'icon') + ' skipped (already in the font, or a duplicate drawing): ' + esc(skip.slice(0, 8).map(function (x) { return x.name; }).join(', ')) + (skip.length > 8 ? '…' : ''));
+      if (fail.length) parts.push('<span class="wf-note-warn">' + plural(fail.length, 'icon') + ' left out — nothing to draw in a font (no filled shape and no stroke): ' + esc(fail.map(function (x) { return x.name; }).join(', ')) + '</span>');
     } else {
       parts.push('<b>' + esc(data.fontName) + ' v' + data.version + '</b>' + (data.version !== s.version ? ' (latest is v' + s.version + ')' : '') +
         ' — ' + plural(data.icons.length, 'icon') + (s.ownerName ? ', created by ' + esc(s.ownerName) : '') + '.');
@@ -657,6 +826,117 @@
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 200);
   }
+
+  // ── Select from Library: verified icons (mock / master) picked in a popup ──
+
+  var pick = { sel: {}, q: '', stage: 'all' };
+  var STAGE = { mock_verified: 'Mock verified', master_verified: 'Master verified' };
+
+  function libraryIcons() {
+    var all = ((SF.libState && SF.libState.icons) || []).filter(Boolean);
+    var status = typeof SF.wfStatusOf === 'function' ? SF.wfStatusOf : function () { return ''; };
+    var seen = {};
+    return all.map(function (ic) {
+      return { id: String(ic.id), name: cleanName(ic.name), svgText: ic.svgContent || '', stage: status(ic) };
+    }).filter(function (ic) {
+      if (!ic.svgText || !STAGE[ic.stage] || seen[ic.name]) return false; // only verified icons, each name once
+      seen[ic.name] = true;
+      return true;
+    });
+  }
+
+  function renderPicker() {
+    var list = libraryIcons();
+    var q = pick.q.toLowerCase();
+    var state = classify();
+    var taken = baseNames(), drawn = {};
+    wf.icons.forEach(function (ic) { taken[ic.name] = true; });
+    Object.keys(state.drawn).forEach(function (k) { drawn[k] = state.drawn[k]; });
+
+    var shown = list.filter(function (ic) {
+      return (pick.stage === 'all' || ic.stage === pick.stage) && (!q || ic.name.indexOf(q) >= 0);
+    });
+    var free = 0;
+    var html = shown.map(function (ic) {
+      var why = taken[ic.name] ? 'already added' : '';
+      if (!why) { var same = drawn[drawKey(ic.svgText)]; if (same) why = 'same drawing as ' + same; }
+      if (why) delete pick.sel[ic.id]; else free++;
+      var on = !!pick.sel[ic.id];
+      return '<button type="button" class="wf-pick-card' + (on ? ' is-on' : '') + (why ? ' is-off' : '') + '" data-wfpick="' + esc(ic.id) + '"' +
+        (why ? ' disabled title="' + esc(why) + '"' : ' aria-pressed="' + on + '"') + '>' +
+        '<span class="wf-pick-tick" aria-hidden="true"></span>' +
+        '<span class="wf-pick-stage wf-pick-' + (ic.stage === 'master_verified' ? 'master' : 'mock') + '" title="' + STAGE[ic.stage] + '"></span>' +
+        '<img src="' + svgSrc(ic.svgText) + '" width="32" height="32" alt="" loading="lazy">' +
+        '<span class="wf-pick-name">' + esc(ic.name) + '</span>' +
+        (why ? '<span class="wf-pick-why">' + esc(why) + '</span>' : '') +
+      '</button>';
+    }).join('');
+
+    var loading = SF.repoLib && SF.repoLib.loading;
+    $('#wfPickGrid').html(html || '<div class="wf-pick-empty">' +
+      (loading ? 'Loading the Icon Library…' : list.length ? 'No verified icon matches.' : 'No mock verified or master verified icon in the Library yet.') + '</div>');
+    var n = Object.keys(pick.sel).length;
+    $('#wfPickCount').text(plural(shown.length, 'verified icon') + (n ? ' · ' + n + ' selected' : ''));
+    $('#wfPickAdd').prop('disabled', !n).text(n ? 'Add ' + plural(n, 'icon') : 'Add icons');
+    $('#wfPickAll').prop('disabled', !free).data('free', free);
+    $('.wf-pick-chip').removeClass('active').filter('[data-wfstage="' + pick.stage + '"]').addClass('active');
+  }
+
+  function openPicker() {
+    $('#wfPick').remove();
+    pick = { sel: {}, q: '', stage: 'all' };
+    $('body').append(
+      '<div class="wf-dlg-overlay" id="wfPick"><div class="wf-dlg wf-pick" role="dialog" aria-modal="true" aria-labelledby="wfPickTitle">' +
+        '<div class="wf-pick-head"><h3 id="wfPickTitle">Select from Library</h3>' +
+          '<button type="button" class="wf-pick-x" id="wfPickClose" aria-label="Close">&times;</button></div>' +
+        '<p class="wf-dlg-sub">Only verified icons are listed: mock verified and master verified. Tick the icons to add to the font.</p>' +
+        '<div class="wf-pick-bar">' +
+          '<input type="search" id="wfPickSearch" placeholder="Search icons by name" autocomplete="off" spellcheck="false">' +
+          '<div class="wf-pick-chips" role="group" aria-label="Verification">' +
+            '<button type="button" class="wf-pick-chip active" data-wfstage="all">All verified</button>' +
+            '<button type="button" class="wf-pick-chip" data-wfstage="mock_verified">Mock</button>' +
+            '<button type="button" class="wf-pick-chip" data-wfstage="master_verified">Master</button>' +
+          '</div>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="wfPickAll">Select all shown</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" id="wfPickNone">Clear</button>' +
+        '</div>' +
+        '<div class="wf-pick-grid" id="wfPickGrid"></div>' +
+        '<div class="wf-dlg-actions"><span class="wf-pick-count" id="wfPickCount"></span>' +
+          '<button type="button" class="btn btn-ghost" id="wfPickCancel">Cancel</button>' +
+          '<button type="button" class="btn btn-primary" id="wfPickAdd" disabled>Add icons</button></div>' +
+      '</div></div>');
+    renderPicker();
+    if (!libraryIcons().length && typeof SF.loadRepoLibraryIcons === 'function') {
+      $('#wfPickGrid').html('<div class="wf-pick-empty">Loading the Icon Library…</div>');
+      $.when(SF.loadRepoLibraryIcons()).always(function () { if ($('#wfPick').length) renderPicker(); });
+    }
+    setTimeout(function () { $('#wfPickSearch').trigger('focus'); }, 30);
+  }
+  function closePicker() { $('#wfPick').remove(); }
+
+  $(document).on('click', '#wfPickLibrary', openPicker);
+  $(document).on('click', '#wfPickClose, #wfPickCancel', closePicker);
+  $(document).on('mousedown', '#wfPick', function (e) { if (e.target === this) closePicker(); });
+  $(document).on('keydown', function (e) { if (e.key === 'Escape' && $('#wfPick').length) closePicker(); });
+  $(document).on('input', '#wfPickSearch', function () { pick.q = $.trim(this.value); renderPicker(); });
+  $(document).on('click', '.wf-pick-chip', function () { pick.stage = String($(this).data('wfstage')); renderPicker(); });
+  $(document).on('click', '.wf-pick-card', function () {
+    var id = String($(this).data('wfpick'));
+    if (pick.sel[id]) delete pick.sel[id]; else pick.sel[id] = true;
+    renderPicker();
+  });
+  $(document).on('click', '#wfPickAll', function () {
+    $('#wfPickGrid .wf-pick-card').not('.is-off').each(function () { pick.sel[String($(this).data('wfpick'))] = true; });
+    renderPicker();
+  });
+  $(document).on('click', '#wfPickNone', function () { pick.sel = {}; renderPicker(); });
+  $(document).on('click', '#wfPickAdd', function () {
+    var chosen = libraryIcons().filter(function (ic) { return pick.sel[ic.id]; });
+    closePicker();
+    if (!chosen.length) return;
+    addIcons(chosen);
+    showToast(plural(chosen.length, 'icon') + ' added from the Library');
+  });
 
   // ── Dialog: name a new font, or pick the saved font the icons go into ────
 
@@ -837,10 +1117,34 @@
     $(document).on('click', '.wf-icon-card[data-wfclass]', function () {
       if (!wf.result) return;
       wf.pick = String($(this).data('wfname'));
+      if (iconByName(wf.pick)) { wf.sel = wf.pick; refresh(); }
       $('#wfFontGrid .wf-icon-card').removeClass('wf-card-picked');
       $(this).addClass('wf-card-picked');
       if (wf.codeTab !== 'css') showCode(wf.codeTab);
       copyText(spanCode(wf.result, wf.pick), 'Copied: ' + spanCode(wf.result, wf.pick));
+    });
+
+    // Stroke width: for all icons, and for the icon that was clicked
+    $(document).on('click', '#wfStrokeAll [data-sw]', function () {
+      setStrokeAll($(this).attr('data-sw') === '' ? null : widthOf($(this).attr('data-sw')));
+    });
+    $(document).on('change', '#wfStrokeAllNum', function () {
+      var v = widthOf($(this).val());
+      if ($(this).val() !== '' && v == null) { showToast('Give a width from 0.1 to 20'); $(this).val(''); return; }
+      setStrokeAll(v);
+    });
+    $(document).on('click', '#wfStrokeOne [data-sw]', function () {
+      setStrokeOne($(this).attr('data-sw') === '' ? null : widthOf($(this).attr('data-sw')));
+    });
+    $(document).on('change', '#wfStrokeOneNum', function () {
+      var v = widthOf($(this).val());
+      if ($(this).val() !== '' && v == null) { showToast('Give a width from 0.1 to 20'); $(this).val(''); return; }
+      setStrokeOne(v);
+    });
+    // Click an icon (waiting to be added, or already in the font) → it is the one "One icon" speaks of
+    $(document).on('click', '.wf-icon-card[data-wfsel]', function () {
+      wf.sel = String($(this).attr('data-wfsel'));
+      refresh();
     });
 
     // Add All to Library button
@@ -867,6 +1171,14 @@
     $(document).on('click', '.swf-open', function () {
       var f = cardFont($(this));
       if (f) SF.openSavedWebfont(f.id, cardVersion($(this)), false);
+    });
+    $(document).on('click', '.swf-share', function () {
+      var f = cardFont($(this));
+      if (!f || !SF.spriteShare) return;
+      SF.spriteShare.open({
+        id: f.id, name: f.fontName, shared: f.shared, sharedWith: f.sharedWith,
+        title: 'Share web font', where: 'Saved WebFonts', shareUrl: 'webfont/' + encodeURIComponent(f.id) + '/share'
+      }, function () { SF.loadSavedWebFonts(); });
     });
     $(document).on('click', '.swf-add', function () {
       var f = cardFont($(this));
@@ -1098,7 +1410,10 @@
     return (f.versions || []).filter(function (x) { return x.v === (v || f.version); })[0] || (f.versions || [])[0] || { v: 1, folderKey: f.folderKey };
   }
   function fileUrl(ver, fname) {
-    return WEBFONT_BASE + '/get-webfont-file?key=' + encodeURIComponent(ver.folderKey + '/' + fname);
+    // a private font's files are served only to the people who can see it, so the link carries the session
+    var sid = sessionHeaders()['x-session-id'];
+    return WEBFONT_BASE + '/get-webfont-file?key=' + encodeURIComponent(ver.folderKey + '/' + fname) +
+      (sid ? '&session_id=' + encodeURIComponent(sid) : '');
   }
   function when(ts) {
     var d = ts ? new Date(isNaN(Number(ts)) ? ts : Number(ts)) : null;
@@ -1148,6 +1463,8 @@
       return '<option value="' + x.v + '"' + (x.v === ver.v ? ' selected' : '') + '>v' + x.v + (x.v === f.version ? ' (latest)' : '') +
         (x.iconCount != null ? ' — ' + plural(x.iconCount, 'icon') : '') + '</option>';
     }).join('');
+    var share = f.shared ? 'All users' : (f.sharedWith || []).length ? plural(f.sharedWith.length, 'person').replace('persons', 'people')
+      : f.sharedWithMe ? 'Shared with you' : f.owner ? 'Private' : '';
     var info = [];
     if (ver.iconCount != null) info.push(plural(ver.iconCount, 'icon') + (ver.added != null && ver.v > 1 ? ' (' + ver.added + ' added in v' + ver.v + ')' : ''));
     if (f.ownerName) info.push('created by ' + esc(f.ownerName));
@@ -1165,7 +1482,8 @@
           '</div>' +
           '<div class="saved-folder-meta">' +
             '<span class="saved-folder-name">' + esc(name) + '</span>' +
-            '<span class="saved-folder-badge">v' + ver.v + '</span>' +
+            '<span class="swf-badges"><span class="saved-folder-badge">v' + ver.v + '</span>' +
+              (share ? '<span class="saved-folder-badge swf-share-badge' + (share === 'Private' ? ' is-private' : '') + '">' + esc(share) + '</span>' : '') + '</span>' +
             '<span class="saved-folder-date">' + info.join(' · ') + '</span>' +
           '</div>' +
           '<div class="saved-folder-actions">' +
@@ -1182,6 +1500,8 @@
             '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg> Preview</button>' +
           (f.canEdit ? '<button type="button" class="swf-act swf-add" title="Add icons to this web font; saved as the next version">' +
             '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> Add icons</button>' : '') +
+          (f.canEdit ? '<button type="button" class="swf-act swf-share" title="Choose who can see this web font: private, all users or specific users">' +
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/></svg> Share</button>' : '') +
           '<button type="button" class="swf-zip-btn" title="Download every file of this version as one ZIP">' + ICON_DL + ' Download All (.zip)</button>' +
         '</div>' +
         '<div class="swf-dl-group">' + chips + '</div>' +

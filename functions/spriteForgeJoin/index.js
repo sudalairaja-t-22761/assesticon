@@ -1579,16 +1579,35 @@ async function wfUploadFont(folder, fileName, buffer) {
     }
 }
 
+const WF_MAX_FILES = 2000;
+// multer drops the files of a refused upload one inside the other; with thousands of files that overflowed the call
+// stack and stopped the whole server. Here each file is dropped on its own turn.
+const wfMemory = multer.memoryStorage();
+wfMemory._removeFile = (req, file, cb) => { delete file.buffer; setImmediate(cb, null); };
 const wfUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 10 * 1024 * 1024, files: 500 },
+    storage: wfMemory,
+    // icons arrive as SVG files, or all together in one text field ("icons") — a large set is far over 500 files
+    limits: { fileSize: 10 * 1024 * 1024, files: WF_MAX_FILES, fieldSize: 40 * 1024 * 1024 },
     fileFilter(req, file, cb) {
         cb(null, file.mimetype === "image/svg+xml" || file.originalname.toLowerCase().endsWith(".svg"));
     }
 });
 
+// An upload that breaks a limit is answered in JSON like every other error (not with Express's HTML error page).
+function wfUploadFiles(req, res, next) {
+    wfUpload.array("files", WF_MAX_FILES)(req, res, (err) => {
+        if (!err) return next();
+        const msg = err.code === "LIMIT_FILE_COUNT" || err.code === "LIMIT_UNEXPECTED_FILE" ? `Too many files in one upload (at most ${WF_MAX_FILES})`
+            : err.code === "LIMIT_FILE_SIZE" || err.code === "LIMIT_FIELD_VALUE" ? "The upload is too large"
+            : (err.message || "The upload could not be read");
+        res.status(400).json({ error: msg });
+    });
+}
+
 // ── Saved web fonts: one entry per name, with versions (lib/webfont-store.js) ──
 const wfLib = require("./lib/webfont-store");
+// Strokes become outlines in a font, with the stroke width chosen for the font or for one icon (lib/font-stroke.js)
+const wfStroke = require("./lib/font-stroke");
 
 // Where the saved fonts live: Stratus on the deployed tool, a folder on disk in local development.
 function wfIo(req) {
@@ -1616,6 +1635,12 @@ async function wfViewer(req) {
 }
 // Everyone may open and download a font; only its creator and admins may add icons to it or delete it.
 const wfCanEdit = (entry, viewer) => viewer.open || viewer.role === "admin" || (!!entry.owner && entry.owner === viewer.email);
+// Who sees a saved font — the same three choices as a saved sprite: private (its creator and admins), all users,
+// or the users it is shared with. A font saved before ownership existed (no owner) is listed for everyone.
+const wfSharedWith = (entry) => (Array.isArray(entry.sharedWith) ? entry.sharedWith : []);
+const wfIsMine = (entry, viewer) => !!viewer.email && !!entry.owner && entry.owner === viewer.email;
+const wfCanSee = (entry, viewer) => viewer.open || viewer.role === "admin" || !entry.owner || entry.shared === true
+    || wfIsMine(entry, viewer) || wfSharedWith(entry).includes(viewer.email);
 
 function wfPublic(entry, viewer) {
     const latest = entry.versions.find(x => x.v === entry.version) || entry.versions[entry.versions.length - 1];
@@ -1623,7 +1648,11 @@ function wfPublic(entry, viewer) {
         id: entry.id, fontName: entry.fontName, owner: entry.owner || "", ownerName: entry.ownerName || "",
         createdAt: entry.createdAt || null, updatedAt: entry.updatedAt || null, savedAt: entry.updatedAt || entry.createdAt || null,
         ts: String(latest.ts || ""), version: entry.version, iconCount: entry.iconCount, folderKey: latest.folderKey,
+        stroke: entry.stroke != null ? entry.stroke : null,
         canEdit: wfCanEdit(entry, viewer),
+        isMine: wfIsMine(entry, viewer), shared: entry.shared === true, sharedWithMe: wfSharedWith(entry).includes(viewer.email),
+        // the list is shown to the creator and admins; everyone else only learns it was shared with them
+        sharedWith: wfCanEdit(entry, viewer) ? wfSharedWith(entry) : [],
         versions: entry.versions.slice().sort((a, b) => b.v - a.v)
             .map(x => ({ v: x.v, ts: x.ts, by: x.byName || x.by || "", iconCount: x.iconCount, added: x.added, folderKey: x.folderKey }))
     };
@@ -1660,8 +1689,17 @@ function wfNothingFilled(svgText) {
 }
 
 // The uploaded icons as [{ name, svg }]: one per file, or one per symbol / named shape of a sprite.
-function wfIncomingIcons(mode, files) {
+function wfIncomingIcons(mode, files, bundle) {
     const out = [];
+    // the page sends every icon in one text field: [{ name, svg }]
+    if (bundle) {
+        let list = [];
+        try { list = JSON.parse(bundle); } catch (_) { list = []; }
+        for (const ic of Array.isArray(list) ? list : []) {
+            if (ic && typeof ic.svg === "string" && /<svg[\s>]/i.test(ic.svg)) out.push({ name: wfSanitizeName(ic.name), svg: ic.svg });
+        }
+    }
+    if (!files.length) return out;
     if (mode !== "sprite") {
         for (const file of files) out.push({ name: wfSanitizeName(file.originalname.replace(/\.svg$/i, "")), svg: file.buffer.toString("utf8") });
         return out;
@@ -1739,7 +1777,12 @@ app.get("/webfont-name", async (req, res) => {
 //   baseId              add the uploaded icons to this saved font: its icons stay, with their codes; icons whose
 //                       name is already in the font are skipped; the new ones follow. Saved as the next version.
 //   mode, files         the icons: SVG files, or one sprite
-app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
+//   icons               the icons as one JSON text field [{ name, svg }] (what the page sends: no limit on file count)
+//   stroke              stroke width for every icon drawn with strokes: a number, or "" for "as drawn". Not sent →
+//                       the saved font keeps its own.
+//   iconStroke          JSON { "<icon name>": number | null } — a stroke width for single icons (null = as the font)
+// With baseId and no new icon, a changed stroke width alone makes the next version.
+app.post("/generate", wfUploadFiles, async (req, res) => {
     const mode  = req.body.mode === "sprite" ? "sprite" : "files";
     const files = req.files || [];
     const tmpDir = path.join(os.tmpdir(), `wf-${uuidv4()}`);
@@ -1767,28 +1810,51 @@ app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
             if (wfLib.findByName(idx, fontName)) return res.status(409).json({ error: `A web font named "${fontName}" already exists. Choose another name, or add icons to the saved one.` });
         }
 
-        if (!files.length) return res.status(400).json({ error: "No SVG files received" });
+        // Stroke widths: one for the font, and one for single icons.
+        const hadStroke = entry && entry.stroke != null ? entry.stroke : null;
+        const fontStroke = req.body.stroke === undefined ? hadStroke : wfStroke.widthOf(req.body.stroke);
+        let iconStroke = {};
+        try { iconStroke = JSON.parse(req.body.iconStroke || "{}") || {}; } catch (_) { iconStroke = {}; }
+        let strokeChanged = fontStroke !== hadStroke;
+        existing = existing.map(ic => {
+            if (!Object.prototype.hasOwnProperty.call(iconStroke, ic.name)) return ic;
+            const sw = wfStroke.widthOf(iconStroke[ic.name]);
+            if ((ic.sw != null ? ic.sw : null) === sw) return ic;
+            strokeChanged = true;
+            const next = { name: ic.name, cp: ic.cp, svg: ic.svg };
+            if (sw != null) next.sw = sw;
+            return next;
+        });
+
+        const incoming = wfIncomingIcons(mode, files, req.body.icons);
+        if (!incoming.length && !(entry && strokeChanged)) return res.status(400).json({ error: "No SVG files received" });
 
         // Which uploaded icons are new.
         const inFont = new Set(existing.map(i => i.name));
+        const drawn = new Map(); // what an icon looks like → its name
+        existing.forEach(i => { const k = wfLib.drawKey(i.svg); if (k && !drawn.has(k)) drawn.set(k, i.name); });
         const seen = new Set();
         const skipped = [];
         let fresh = [];
-        for (const ic of wfIncomingIcons(mode, files)) {
-            if (inFont.has(ic.name)) skipped.push({ name: ic.name, reason: "already in font" });
-            else if (seen.has(ic.name)) skipped.push({ name: ic.name, reason: "same name twice in this upload" });
-            else { seen.add(ic.name); fresh.push(ic); }
+        for (const ic of incoming) {
+            if (inFont.has(ic.name)) { skipped.push({ name: ic.name, reason: "already in font" }); continue; }
+            if (seen.has(ic.name)) { skipped.push({ name: ic.name, reason: "same name twice in this upload" }); continue; }
+            // the same drawing under another name is a duplicate too
+            const key = wfLib.drawKey(ic.svg);
+            if (key && drawn.has(key)) { skipped.push({ name: ic.name, reason: "same drawing as " + drawn.get(key), sameAs: drawn.get(key) }); continue; }
+            if (key) drawn.set(key, ic.name);
+            seen.add(ic.name); fresh.push(ic);
         }
-        // A drawing made only of strokes has no outline to put in a font: it is left out and named.
+        // A drawing with nothing filled and nothing stroked has no outline to put in a font: it is left out and named.
         const failed = [];
         fresh = fresh.filter(ic => {
-            if (!wfNothingFilled(ic.svg)) return true;
-            failed.push({ name: ic.name, reason: "no filled shape (stroke-only icons cannot go into a font)" });
+            if (!wfNothingFilled(ic.svg) || wfStroke.hasStroke(ic.svg)) return true;
+            failed.push({ name: ic.name, reason: "nothing to draw (no filled shape and no stroke)" });
             return false;
         });
-        if (!fresh.length) {
+        if (!fresh.length && !(entry && strokeChanged)) {
             return res.status(400).json({
-                error: failed.length ? "None of the new icons can be put in a font: they have no filled shape"
+                error: failed.length ? "None of the new icons can be put in a font: they draw nothing"
                     : entry ? "Every icon is already in this web font — there is nothing new to add" : "No valid icons found",
                 skipped, failed
             });
@@ -1799,24 +1865,33 @@ app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
 
         // Codes: an icon keeps its code for ever, new icons get the next ones.
         let next = existing.reduce((m, i) => Math.max(m, i.cp), wfLib.FIRST_CODE - 1) + 1;
-        fresh = fresh.map(ic => ({ name: ic.name, cp: next++, svg: ic.svg }));
+        fresh = fresh.map(ic => {
+            const row = { name: ic.name, cp: next++, svg: ic.svg };
+            const sw = wfStroke.widthOf(iconStroke[ic.name]);
+            if (sw != null) row.sw = sw;
+            return row;
+        });
 
+        // A font has no strokes: an icon drawn with strokes goes in as the outline of its strokes, at the width
+        // chosen for it, else for the font, else as drawn. Icons without strokes keep their own curves.
+        const widthFor = (ic) => (ic.sw != null ? ic.sw : fontStroke);
         const build = (icons, n) => wfLib.buildFont({
             fontName, dir: path.join(tmpDir, String(n)),
-            glyphs: icons.map(ic => ({ name: ic.name, cp: ic.cp, svg: wfPrepSvg(ic.svg) }))
+            glyphs: icons.map(ic => ({ name: ic.name, cp: ic.cp, svg: wfStroke.outline(ic.svg, widthFor(ic)) || wfPrepSvg(ic.svg) }))
         });
         const all  = existing.concat(fresh);
         const bufs = await build(all, 1);
 
         const glyphs = all.map(ic => ({ name: ic.name, cp: ic.cp.toString(16) }));
         const { css, previewHtml } = wfCssAndPreview(fontName, glyphs, { eot: true, woff2: true, woff: true, ttf: true, svg: true });
-        const sprite = wfLib.buildSprite(all);
+        // the sprite keeps real strokes, at the same widths as the font
+        const sprite = wfLib.buildSprite(all.map(ic => (widthFor(ic) != null ? { name: ic.name, svg: wfStroke.withStrokeWidth(ic.svg, widthFor(ic)) } : ic)));
 
         // Save as the next version.
         const now = new Date();
         const v   = entry ? entry.version + 1 : 1;
         const id  = entry ? entry.id : fontName;
-        const ver = { v, ts: now.getTime(), by: viewer.email || "", byName: viewer.name || "", iconCount: all.length, added: fresh.length, folderKey: `webfonts/${id}/v${v}` };
+        const ver = { v, ts: now.getTime(), by: viewer.email || "", byName: viewer.name || "", iconCount: all.length, added: fresh.length, folderKey: `webfonts/${id}/v${v}`, stroke: fontStroke };
         await store.saveVersion({ fontName }, ver, {
             [`${fontName}.woff2`]: bufs.woff2, [`${fontName}.woff`]: bufs.woff, [`${fontName}.ttf`]: bufs.ttf,
             [`${fontName}.eot`]: bufs.eot, [`${fontName}.svg`]: bufs.svg, [`${fontName}.css`]: css,
@@ -1829,11 +1904,17 @@ app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
         if (!entry && saved) return res.status(409).json({ error: `A web font named "${fontName}" already exists. Choose another name.` });
         if (!saved) {
             saved = { id, fontName, owner: viewer.email || "", ownerName: viewer.name || "", createdAt: now.toISOString(), versions: [] };
+            // sharing chosen when the font is created (private when nothing is said)
+            let sharing = null;
+            try { sharing = spSharingOf(JSON.parse(req.body.sharing || "null"), viewer.email ? { email: viewer.email } : null); } catch (_) { /* private */ }
+            saved.shared = !!(sharing && sharing.shared);
+            saved.sharedWith = sharing ? sharing.sharedWith : [];
             idx.entries.unshift(saved);
         }
         saved.versions = saved.versions.filter(x => x.v !== v).concat([ver]);
         saved.version = v;
         saved.iconCount = all.length;
+        saved.stroke = fontStroke;
         saved.updatedAt = now.toISOString();
         delete saved.legacy;
         await store.writeIndex(idx);
@@ -1842,6 +1923,7 @@ app.post("/generate", wfUpload.array("files", 500), async (req, res) => {
         res.json({
             fontName, icons: glyphs.map(g => g.name), glyphs, css, previewHtml, sprite,
             added: fresh.map(ic => ic.name), skipped, failed,
+            stroke: fontStroke, iconStroke: all.reduce((m, ic) => { if (ic.sw != null) m[ic.name] = ic.sw; return m; }, {}),
             saved: wfPublic(saved, viewer),
             fonts: { woff2: wfB64(bufs.woff2), woff: wfB64(bufs.woff), ttf: wfB64(bufs.ttf), eot: wfB64(bufs.eot), svg: wfB64(bufs.svg) }
         });
@@ -1860,6 +1942,7 @@ app.get("/webfont/:id", async (req, res) => {
         const store  = wfLib.createStore(wfIo(req));
         const entry  = wfLib.findById(await store.readIndex(), req.params.id);
         if (!entry) return res.status(404).json({ error: "This saved web font no longer exists" });
+        if (!wfCanSee(entry, viewer)) return res.status(403).json({ error: "This web font is private. Ask its creator to share it with you." });
         const ver = store.versionOf(entry, req.query.v);
         if (!ver) return res.status(404).json({ error: "This version does not exist" });
         const n = entry.fontName;
@@ -1870,6 +1953,7 @@ app.get("/webfont/:id", async (req, res) => {
         const glyphs = sources.map(ic => ({ name: ic.name, cp: ic.cp.toString(16) }));
         res.json({
             fontName: n, version: ver.v, icons: glyphs.map(g => g.name), glyphs, sources,
+            stroke: ver.stroke != null ? ver.stroke : null,
             css: cssBuf ? cssBuf.toString("utf8") : "", previewHtml: htmlBuf ? htmlBuf.toString("utf8") : "",
             sprite: spriteBuf ? spriteBuf.toString("utf8") : wfLib.buildSprite(sources),
             saved: wfPublic(entry, viewer),
@@ -1967,10 +2051,35 @@ app.get("/list-webfonts", async (req, res) => {
     try {
         const viewer = await wfViewer(req);
         const idx = await wfLib.createStore(wfIo(req)).readIndex();
-        res.json({ success: true, fonts: idx.entries.map(e => wfPublic(e, viewer)) });
+        res.json({ success: true, fonts: idx.entries.filter(e => wfCanSee(e, viewer)).map(e => wfPublic(e, viewer)) });
     } catch (err) {
         console.error("[list-webfonts]", err);
         res.status(500).json({ success: false, message: err.message || "List failed" });
+    }
+});
+
+// POST /webfont/:id/share   Body: { shared: true } (all users) | { sharedWith: [emails] } | { shared: false } (private)
+// The same choices and body as a saved sprite. Creator or admin only.
+app.post("/webfont/:id/share", async (req, res) => {
+    try {
+        const viewer = await wfViewer(req);
+        const store  = wfLib.createStore(wfIo(req));
+        const idx    = await store.readIndex();
+        const entry  = wfLib.findById(idx, req.params.id);
+        if (!entry) return res.status(404).json({ success: false, message: "Not found" });
+        if (!wfCanEdit(entry, viewer)) return res.status(403).json({ success: false, message: "Only the person who created this web font, or an admin, can change sharing" });
+        const sharing = spSharingOf(req.body, entry.owner ? { email: entry.owner } : null) || { shared: false, sharedWith: [] };
+        const anyone  = sharing.shared || sharing.sharedWith.length > 0;
+        entry.shared = sharing.shared;
+        entry.sharedWith = sharing.sharedWith;
+        entry.sharedAt = anyone ? new Date().toISOString() : null;
+        entry.sharedBy = anyone ? (viewer.email || null) : null;
+        await store.writeIndex(idx);
+        console.log(`[webfont/share] ${entry.id} shared=${sharing.shared} users=${sharing.sharedWith.length} by ${viewer.email || "anonymous"}`);
+        return res.json({ success: true, id: entry.id, shared: sharing.shared, sharedWith: sharing.sharedWith });
+    } catch (err) {
+        console.error("[webfont/share]", err);
+        return res.status(500).json({ success: false, message: err.message || "Share failed" });
     }
 });
 
@@ -2017,6 +2126,12 @@ app.get("/get-webfont-file", async (req, res) => {
 
     try {
         if (!shouldUseStratus(req) && !key.startsWith("webfonts/")) return res.status(404).send("Not found");
+        // a file of a saved font: only for the people who can see that font (the page adds session_id to the link)
+        const m = /^webfonts\/([^/]+)\/v\d+\//.exec(key);
+        if (m) {
+            const entry = wfLib.findById(await wfLib.createStore(wfIo(req)).readIndex(), m[1]);
+            if (entry && !wfCanSee(entry, await wfViewer(req))) return res.status(403).send("This web font is private");
+        }
         const buffer = shouldUseStratus(req) ? await stratusGet(req, key) : await wfIo(req).get(key);
         const fname  = key.split("/").pop() || "download";
         res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);

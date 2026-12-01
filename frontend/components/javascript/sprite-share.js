@@ -186,7 +186,9 @@
   /** Open the Share dialog for a saved folder ({ id, name, shared, sharedWith }). onDone() runs after a save. */
   function open(folder, onDone) {
     ensureModal();
-    $('#sshFolder').html('Who can see <b>' + esc(folder.name || folder.id) + '</b> in Saved Sprites?');
+    // the same dialog shares a saved web font: it passes its own title, page name and share address
+    $('#sshTitle').text(folder.title || 'Share sprite');
+    $('#sshFolder').html('Who can see <b>' + esc(folder.name || folder.id) + '</b> in ' + esc(folder.where || 'Saved Sprites') + '?');
     mount($('#sshPicker'), { shared: !!folder.shared, sharedWith: folder.sharedWith || [] });
     $('#sshSave').prop('disabled', false).text('Save sharing');
     $('#sshModal').data('folder', folder).data('done', onDone || null).removeClass('hidden');
@@ -204,7 +206,7 @@
     }
     var $btn = $(this).prop('disabled', true).text('Saving…');
     $.ajax({
-      url: url('api/saved-sprite/' + encodeURIComponent(folder.id) + '/share'),
+      url: url(folder.shareUrl || ('api/saved-sprite/' + encodeURIComponent(folder.id) + '/share')),
       type: 'POST', headers: headers(), contentType: 'application/json', dataType: 'json',
       data: JSON.stringify(value)
     }).then(function (res) {

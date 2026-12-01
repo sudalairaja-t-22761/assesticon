@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var p = fetch('components/templates/svg-webfont.html?v=5').then(function (r) { return r.text(); });
+  var p = fetch('components/templates/svg-webfont.html?v=7').then(function (r) { return r.text(); });
   window._componentPromises = window._componentPromises || [];
   window._componentPromises.push(p);
 

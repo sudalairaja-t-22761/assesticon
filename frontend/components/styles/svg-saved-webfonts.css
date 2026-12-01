@@ -121,3 +121,15 @@
 #savedWebfontsList .swf-card { display: block; }
 #savedWebfontsList.saved-folders-grid { grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
 .swf-card .saved-folder-header { flex-wrap: wrap; }
+
+/* long details wrap inside the card instead of running under the version menu or into the next card */
+.swf-card { min-width: 0; overflow: hidden; }
+.swf-card .saved-folder-header { flex-wrap: nowrap; align-items: flex-start; }
+.swf-card .saved-folder-meta { min-width: 0; flex: 1 1 0; }
+.swf-card .saved-folder-name { overflow-wrap: anywhere; }
+.swf-card .saved-folder-date { white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
+.swf-card .saved-folder-actions { flex: 0 0 auto; }
+.swf-badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.swf-share-badge { background: color-mix(in srgb, #12AA67 16%, transparent); color: #0d8a53; }
+.swf-share-badge.is-private { background: var(--bg-hover); color: var(--text-secondary); }
+@media (max-width: 560px) { .swf-card .saved-folder-header { flex-wrap: wrap; } #savedWebfontsList.saved-folders-grid { grid-template-columns: 1fr; } }
