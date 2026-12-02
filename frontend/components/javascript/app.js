@@ -607,7 +607,7 @@
   function previewSvgForIcon(icon) {
     var previewAttrs = SF.buildPreviewAttrs(icon);
     var previewDefs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-    var previewStyle = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+    var previewStyle = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
     return '<svg xmlns="' + SVG_NAMESPACE + '" viewBox="' +
       icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
       '" width="40" height="40"' + previewAttrs + '>' + previewDefs + previewStyle + icon.svgContent + '</svg>';
@@ -616,7 +616,7 @@
   function buildStandaloneIconSvg(icon) {
     var rootAttrs = SF.buildPreviewAttrs(icon);
     var defs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-    var style = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+    var style = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
     return '<?xml version="1.0" encoding="utf-8"?>\n' +
       '<svg xmlns="' + SVG_NAMESPACE + '" viewBox="' +
       icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +

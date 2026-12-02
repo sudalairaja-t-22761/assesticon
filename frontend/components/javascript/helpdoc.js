@@ -314,9 +314,9 @@
       }
 
       var previewDefs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-      var previewStyle = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+      var previewStyle = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
 
-      var previewSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' +
+      var previewSvg = '<svgviewBox="' +
         icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
         '" width="' + size + '" height="' + size + '"' + previewAttrs + '>' +
         previewDefs + previewStyle + previewContent + '</svg>';
@@ -365,7 +365,6 @@
     lines.push('<meta charset="UTF-8">');
     lines.push('<meta name="viewport" content="width=device-width, initial-scale=1.0">');
     lines.push('<title>Icon Reference — SpriteForge</title>');
-    lines.push('<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">');
     lines.push('<style>');
     lines.push('*{box-sizing:border-box;margin:0;padding:0}');
     lines.push('body{font-family:Inter,-apple-system,sans-serif;background:#f5f7fa;color:#1a1d21;padding:32px}');
@@ -390,8 +389,8 @@
     state.icons.forEach(function (icon) {
       var previewAttrs = SF.buildPreviewAttrs(icon);
       var previewDefs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-      var previewStyle = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
-      var previewSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' +
+      var previewStyle = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
+      var previewSvg = '<svgviewBox="' +
         icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
         '" width="48" height="48"' + previewAttrs + '>' + previewDefs + previewStyle + icon.svgContent + '</svg>';
 

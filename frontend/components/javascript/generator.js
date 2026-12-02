@@ -15,6 +15,212 @@
 
   var NEW_SPRITE_WIDTH = 400, NEW_SPRITE_HEIGHT = 200;   // canvas of a newly created sprite (minimum)
 
+  // ── CRM sprite pattern: looks from a class, colours from a variable ───────
+  //
+  // A sprite is written the way the CRM sprite is:
+  //   <g id="…" class="strokeWQZCI" transform="…">
+  //   <path class="strokeWQZCI" stroke="var(--zcicn-color-baseStroke)" d="…" vector-effect="non-scaling-stroke"/>
+  //   <path fill="var(--zcicn-color-baseStroke)" d="…"/>
+  // fill:none, stroke-width 1.5 and round caps / joins come from the strokeWQZCI class in <style>; the colour comes
+  // from the --zcicn-color-baseStroke variable. Rules (the same as convert_svg_to_classes.py):
+  //   - every icon group gets class="strokeWQZCI" (in place of fill="none"); in an icon that had no fill="none"
+  //     group, each shape first gets the fill it was drawn with, so the class cannot make it hollow;
+  //   - a plain line (no fill, base colour, width 1.5, round caps and joins; path / circle / line) gets the class,
+  //     the variable as its stroke and vector-effect="non-scaling-stroke";
+  //   - a filled shape, or a stroke of another width, gets NO class (the class would make it hollow, or 1.5 wide):
+  //     its base colour becomes the variable and it keeps only what differs from the group;
+  //   - other colours, stroke-opacity, clip paths, ids, d and transform stay as they are.
+  // Nothing changes how an icon is drawn: what does not fit a rule is left alone, and an icon that is already in
+  // this pattern (a loaded sprite) is written back unchanged.
+
+  var PATTERN_CLASS = 'strokeWQZCI';
+  var PATTERN_VAR_NAME = '--zcicn-color-baseStroke';
+  var PATTERN_VAR = 'var(' + PATTERN_VAR_NAME + ')';
+  var PATTERN_RULES =
+    '\t.' + PATTERN_CLASS + '{\n' +
+    '\t\tfill: none;stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;\n' +
+    '\t}\n' +
+    '\t.' + PATTERN_CLASS + ' path.' + PATTERN_CLASS + ',.' + PATTERN_CLASS + ' circle.' + PATTERN_CLASS + ',.' + PATTERN_CLASS + ' line.' + PATTERN_CLASS + '{\n' +
+    '\t\tfill:none;stroke-width: var(--icon-stroke, 1.5)!important;stroke-linecap:round !important;stroke-linejoin:round !important;vector-effect:none;\n' +
+    '\t}';
+  var SHAPE_TAGS = { path: 1, circle: 1, line: 1, rect: 1, ellipse: 1, polygon: 1, polyline: 1 };
+  var CLASS_TAGS = { path: 1, circle: 1, line: 1 };   // the tags the class rule in <style> names
+  var LOOK_FIRST = ['id', 'class', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-opacity'];
+
+  // A colour as #rrggbb, or '' when it is not a plain colour (none, white, currentColor, url(), var(), …).
+  function plainColor(v) {
+    v = String(v == null ? '' : v).trim().toLowerCase();
+    if (v === 'black') return '#000000';
+    var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(v);
+    if (!m) return '';
+    var h = m[1].length === 3 ? m[1].replace(/./g, '$&$&') : m[1];
+    return h === 'ffffff' ? '' : '#' + h;
+  }
+
+  function hasPatternClass(cls) { return (' ' + (cls || '') + ' ').indexOf(' ' + PATTERN_CLASS + ' ') >= 0; }
+
+  // What the sprite writer puts on an icon's <g>, besides id and transform.
+  function groupLook(icon) {
+    var contentHasStroke = /<[^>]+\bstroke\s*=/i.test(icon.svgContent || '');
+    return {
+      fill: icon.rootFill || (icon.colorMode === 'stroke' ? 'none' : ''),
+      stroke: icon.rootStroke && !contentHasStroke ? icon.rootStroke : '',
+      root: icon.rootLook || null   // stroke width / cap / join written on the icon file's <svg>
+    };
+  }
+
+  function parseGroup(look, content) {
+    var doc = new DOMParser().parseFromString(
+      '<svg xmlns="' + SVG_NS + '" xmlns:xlink="' + XLINK_NS + '"><g' +
+      (look.fill ? ' fill="' + SF.escapeAttr(look.fill) + '"' : '') + (look.stroke ? ' stroke="' + SF.escapeAttr(look.stroke) + '"' : '') +
+      Object.keys(look.root || {}).map(function (a) { return ' ' + a + '="' + SF.escapeAttr(look.root[a]) + '"'; }).join('') +
+      '>' + content + '</g></svg>', 'image/svg+xml');
+    if (doc.querySelector('parsererror')) return null;
+    return doc.documentElement.firstChild;
+  }
+
+  function shapesOf(g) {
+    return Array.prototype.filter.call(g.querySelectorAll('*'), function (el) {
+      return SHAPE_TAGS[el.localName] && !el.closest('clipPath, mask, defs, pattern, symbol, marker');
+    });
+  }
+
+  // The value an element has for a presentation attribute: its own, or the nearest group's, up to the icon's <g>.
+  function lookOf(el, g, name) {
+    for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
+      if (n.hasAttribute(name)) return n.getAttribute(name);
+      if (n === g) break;
+    }
+    return null;
+  }
+
+  // The colour most icons are drawn with — the one the variable stands for.
+  function baseColorOf(icons) {
+    var count = {}, best = '', add = function (v) { var c = plainColor(v); if (c) count[c] = (count[c] || 0) + 1; };
+    icons.forEach(function (icon) {
+      if (hasPatternClass(icon.gClass)) return;
+      var look = groupLook(icon);
+      add(look.fill); add(look.stroke);
+      String(icon.svgContent || '').replace(/\s(?:fill|stroke)\s*=\s*"([^"]*)"/gi, function (m, v) { add(v); return m; });
+    });
+    Object.keys(count).forEach(function (c) { if (!best || count[c] > count[best]) best = c; });
+    return best || '#000000';   // no colour written anywhere: the icons are drawn in the default black
+  }
+
+  // An icon whose <g> had no fill="none" can still take the class when every shape can say its own fill:
+  // only plain shapes and groups, none styled by a class or a style attribute.
+  function canTakeClass(g) {
+    return Array.prototype.every.call(g.querySelectorAll('*'), function (el) {
+      if (el.closest('clipPath, defs')) return true;
+      return (el.localName === 'g' || SHAPE_TAGS[el.localName]) && !el.hasAttribute('style') && !el.hasAttribute('class');
+    });
+  }
+
+  // Before the group's fill becomes the class's fill:none, each shape that took its fill from the group
+  // (or had none: black) gets that fill as its own attribute.
+  function keepFills(g) {
+    var groupFill = g.getAttribute('fill') || '#000000';
+    shapesOf(g).forEach(function (el) {
+      for (var n = el; n !== g; n = n.parentNode) if (n.hasAttribute('fill')) return;
+      el.setAttribute('fill', groupFill);
+    });
+    g.setAttribute('fill', 'none');
+  }
+
+  function orderAttrs(el) {
+    // attribute order of the pattern: id, class, colours and widths, the rest, vector-effect last
+    var attrs = Array.prototype.map.call(el.attributes, function (a) { return { n: a.name, v: a.value }; });
+    var rank = function (a) { var i = LOOK_FIRST.indexOf(a.n); return a.n === 'vector-effect' ? 999 : i >= 0 ? i : 100; };
+    var sorted = attrs.map(function (a, i) { return { a: a, i: i }; })
+      .sort(function (x, y) { return rank(x.a) - rank(y.a) || x.i - y.i; }).map(function (x) { return x.a; });
+    attrs.forEach(function (a) { el.removeAttribute(a.n); });
+    sorted.forEach(function (a) { el.setAttribute(a.n, a.v); });
+  }
+
+  /**
+   * One icon in the pattern: { cls, fill, stroke, content } — the class / fill / stroke of its <g>, and its content.
+   * ctx: { base, usesBase } — the colour the variable stands for, and whether the variable was used.
+   */
+  function patternIcon(icon, ctx) {
+    var look = groupLook(icon), base = ctx.base;
+    var asIs = { cls: icon.gClass || '', fill: look.fill, stroke: look.stroke, content: icon.svgContent };
+    if (hasPatternClass(icon.gClass)) { asIs.fill = look.fill === 'none' ? '' : look.fill; return asIs; } // in the pattern already
+    if (!base || (icon.styleContent && /\bclass\s*=/.test(icon.svgContent || ''))) return asIs; // looks from its own classes
+
+    if (icon.fillDefault && look.fill === 'none') look.fill = '';   // no fill="none" on its root: see keepFills
+    if (!look.stroke && icon.rootStroke) look.stroke = icon.rootStroke;   // the root's stroke, for shapes that have none
+    var g = parseGroup(look, icon.svgContent || '');
+    if (!g) return asIs;
+    var isBase = function (v) { return plainColor(v) === base; };
+    var classed = String(look.fill).toLowerCase() === 'none';   // <g fill="none"> → <g class="strokeWQZCI">
+    if (!classed && !icon.gClass && canTakeClass(g)) { keepFills(g); classed = true; }
+    var changed = classed;
+
+    shapesOf(g).forEach(function (el) {
+      if (el.hasAttribute('style') || el.hasAttribute('class')) return;   // styled some other way: left alone
+      var fill = lookOf(el, g, 'fill'), stroke = lookOf(el, g, 'stroke');
+      var stroked = !!stroke && String(stroke).toLowerCase() !== 'none';
+      var width = lookOf(el, g, 'stroke-width'), cap = lookOf(el, g, 'stroke-linecap'), join = lookOf(el, g, 'stroke-linejoin');
+      var set = {}, drop = [];
+
+      if (classed && CLASS_TAGS[el.localName] && String(fill).toLowerCase() === 'none' && stroked && isBase(stroke) &&
+          parseFloat(width) === 1.5 && (cap == null || cap === 'round') && (join == null || join === 'round') &&
+          !el.hasAttribute('vector-effect')) {
+        // a plain line: everything from the class. A cap / join that is not written counts as round, as in
+        // convert_svg_to_classes.py — the CRM icons are round, and the class makes them so.
+        drop = ['fill', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'stroke-miterlimit'];
+        set = { 'class': PATTERN_CLASS, stroke: PATTERN_VAR, 'vector-effect': 'non-scaling-stroke' };
+      } else {
+        // the colour as the variable; the attributes the group's class already gives are removed
+        if (isBase(el.getAttribute('fill'))) set.fill = PATTERN_VAR;
+        if (isBase(el.getAttribute('stroke'))) set.stroke = PATTERN_VAR;
+        if (classed && String(el.getAttribute('fill')).toLowerCase() === 'none' &&
+            String(lookOf(el.parentNode, g, 'fill')).toLowerCase() === 'none') drop.push('fill');
+        if (classed && stroked) {
+          // the group's class now gives 1.5 / round / round: say only what differs from that
+          [['stroke-width', width, '1', '1.5'], ['stroke-linecap', cap, 'round', 'round'], ['stroke-linejoin', join, 'round', 'round']]
+            .forEach(function (r) {
+              var name = r[0], value = r[1] == null ? r[2] : String(r[1]);
+              var same = name === 'stroke-width' ? parseFloat(value) === 1.5 : value === r[3];
+              if (same) {
+                var up = lookOf(el.parentNode, g, name);   // dropped only when what it then inherits is the same
+                if (el.hasAttribute(name) && (up == null || (name === 'stroke-width' ? parseFloat(up) === 1.5 : up === r[3]))) drop.push(name);
+                return;
+              }
+              // written on the element or a group inside the icon: stays; from the icon's root (or nowhere): written here
+              for (var n = el; n !== g; n = n.parentNode) if (n.hasAttribute(name)) return;
+              set[name] = value;
+            });
+          if ((join == null || join === 'round') && el.hasAttribute('stroke-miterlimit')) drop.push('stroke-miterlimit'); // no use on a round join
+        }
+      }
+      if (!drop.length && !Object.keys(set).length) return;
+      changed = true;
+      if (set.fill === PATTERN_VAR || set.stroke === PATTERN_VAR) ctx.usesBase = true;
+      drop.forEach(function (a) { el.removeAttribute(a); });
+      Object.keys(set).forEach(function (a) { el.setAttribute(a, set[a]); });
+      orderAttrs(el);
+    });
+
+    var gFill = classed ? '' : (isBase(look.fill) ? PATTERN_VAR : look.fill);
+    var gStroke = isBase(look.stroke) ? PATTERN_VAR : look.stroke;
+    if (gFill === PATTERN_VAR || gStroke === PATTERN_VAR) { ctx.usesBase = true; changed = true; }
+    if (!changed) return asIs;
+    var ser = new XMLSerializer(), content = '';
+    Array.prototype.forEach.call(g.childNodes, function (n) { content += ser.serializeToString(n); });
+    return { cls: classed ? PATTERN_CLASS : (icon.gClass || ''), fill: gFill, stroke: gStroke, content: SF.cleanSvgContent(content) };
+  }
+
+  // The <style> lines the pattern needs and the sprite does not have yet: the colour variable and the class rules.
+  function patternStyle(existing, ctx, usesPattern) {
+    var out = [];
+    if (ctx.usesBase && ctx.base && !new RegExp(PATTERN_VAR_NAME + '\\s*:').test(existing)) {
+      out.push('\t:root {\n\t\t' + PATTERN_VAR_NAME + ': ' + ctx.base.toUpperCase() + ';\n\t}');
+    }
+    if (usesPattern && !new RegExp('\\.' + PATTERN_CLASS + '\\s*\\{').test(existing)) out.push(PATTERN_RULES);
+    return out;
+  }
+
   /**
    * Generate the SVG sprite string
    * @returns {string} Complete SVG sprite content
@@ -54,35 +260,44 @@
       lines.push('</defs>');
     }
 
+    // Every icon in the CRM sprite pattern (class + colour variable); see patternIcon above.
+    var ctx = { base: baseColorOf(state.icons), usesBase: false };
+    var drawn = state.icons.map(function (icon) {
+      try { return patternIcon(icon, ctx); }
+      catch (e) { var look = groupLook(icon); return { cls: icon.gClass || '', fill: look.fill, stroke: look.stroke, content: icon.svgContent }; }
+    });
+    var usesPattern = drawn.some(function (d) { return hasPatternClass(d.cls); });
+
     lines.push('<style type="text/css">');
+    patternStyle(allStyles, ctx, usesPattern).forEach(function (block) { lines.push(block); });
     if (allStyles.trim()) {
       lines.push(allStyles.trim());
     }
     lines.push('</style>');
 
-    state.icons.forEach(function (icon) {
+    state.icons.forEach(function (icon, i) {
       var tx = Math.round(icon.spriteX - icon.originX);
       var ty = Math.round(icon.spriteY - icon.originY);
-      var contentHasStroke = /<[^>]+\bstroke\s*=/i.test(icon.svgContent || '');
+      var d = drawn[i];
 
       var gAttrs = 'id="' + SF.escapeAttr(icon.gId) + '"';
+      if (d.cls) {
+        gAttrs += ' class="' + SF.escapeAttr(d.cls) + '"';
+      }
 
       if (!(Math.abs(tx) < 0.001 && Math.abs(ty) < 0.001)) {
         gAttrs += ' transform="translate(' + tx + ',' + ty + ')"';
       }
 
-      if (icon.rootFill) {
-        gAttrs += ' fill="' + SF.escapeAttr(icon.rootFill) + '"';
+      if (d.fill) {
+        gAttrs += ' fill="' + SF.escapeAttr(d.fill) + '"';
       }
-      if (icon.rootStroke && !contentHasStroke) {
-        gAttrs += ' stroke="' + SF.escapeAttr(icon.rootStroke) + '"';
-      }
-      if (icon.colorMode === 'stroke' && !icon.rootFill) {
-        gAttrs += ' fill="none"';
+      if (d.stroke) {
+        gAttrs += ' stroke="' + SF.escapeAttr(d.stroke) + '"';
       }
 
       lines.push('<g ' + gAttrs + '>');
-      lines.push(icon.svgContent);
+      lines.push(d.content);
       lines.push('</g>');
     });
 

@@ -102,6 +102,13 @@
 
     var colorMode = SF.detectColorMode(svgEl, innerContent, rootFill, rootStroke);
 
+    // stroke width / cap / join written on the root <svg> (icon sets that style the whole icon there)
+    var rootLook = null;
+    ['stroke-width', 'stroke-linecap', 'stroke-linejoin'].forEach(function (a) {
+      var v = svgEl.getAttribute(a);
+      if (v) { rootLook = rootLook || {}; rootLook[a] = v; }
+    });
+
     // For stroke-mode icons whose root has fill="none", push fill="none"
     // down into child elements that don't already declare their own fill.
     if (colorMode === 'stroke' && rootFill && rootFill.toLowerCase() === 'none') {
@@ -131,6 +138,9 @@
       originalRootFill: finalFill,
       originalRootStroke: finalStroke,
       originalColorMode: colorMode,
+      // a line icon whose root has no fill at all: its shapes without a fill are drawn black, not hollow
+      fillDefault: colorMode === 'stroke' && !rootFill,
+      rootLook: rootLook,
       symbolId: SF.makeSymbolId(baseName),
       svgContent: innerContent,
       originX: vx,
@@ -205,6 +215,7 @@
       var gStroke = spriteRootStroke;
       var innerContent = '';
       var gId = '';
+      var gClass = ''; // the class of the icon's <g> (strokeWQZCI in the CRM sprite pattern): written back as it is
 
       // --- Format A: SpriteForge format (<symbol> → <use href="#gId"> → <g>) ---
       var useEl = symbol.querySelector('use');
@@ -232,6 +243,7 @@
           }
           gFill = gEl.getAttribute('fill') || spriteRootFill;
           gStroke = gEl.getAttribute('stroke') || spriteRootStroke;
+          gClass = gEl.getAttribute('class') || '';
 
           for (var ci = 0; ci < gEl.childNodes.length; ci++) {
             var child = gEl.childNodes[ci];
@@ -316,6 +328,8 @@
         name: name,
         gId: gId,
         symbolId: symbolId,
+        gClass: gClass,
+        previewStyle: spriteStyles,           // the sprite's <style>, so this icon's classes work in previews
         sourceSymbolId: symbolId,          // id in the loaded sprite, kept to rename its CSS class
         followsNaming: known.matched,      // written with a known prefix / suffix → renamed with the settings
         svgContent: innerContent,
@@ -405,6 +419,8 @@
           name: name,
           gId: gId,
           symbolId: SF.makeSymbolId(name),
+          gClass: gEl.getAttribute('class') || '',
+          previewStyle: spriteStyles,           // the sprite's <style>, so this icon's classes work in previews
           svgContent: innerContent,
           defsContent: !spriteDefsAssigned ? spriteDefs : '',
           styleContent: !spriteStylesAssigned ? spriteStyles : '',

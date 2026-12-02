@@ -154,10 +154,14 @@
     return null;
   }
 
+  // The icon's name as it was uploaded: capitals and "_" stay. Only what a CSS class cannot hold (spaces, dots,
+  // other signs) becomes "-".
   function cleanName(id) {
-    return (id || '').replace(/[^a-zA-Z0-9]/g, '-').toLowerCase()
+    return (id || '').replace(/[^a-zA-Z0-9_-]/g, '-')
       .replace(/-+/g, '-').replace(/^-+|-+$/g, '') || 'icon';
   }
+  // Two names that differ only in capitals are the same icon ("Mail" and "mail" cannot both be in one font).
+  function nameKey(name) { return String(name || '').toLowerCase(); }
 
   function parseSpriteFile(file) {
     return new Promise(function (resolve, reject) {
@@ -177,8 +181,8 @@
           var icons = [];
           function uniq(base) {
             var n = base, i = 2;
-            while (seen[n]) n = base + '-' + i++;
-            seen[n] = true;
+            while (seen[n.toLowerCase()]) n = base + '-' + i++;
+            seen[n.toLowerCase()] = true;
             return n;
           }
 
@@ -271,7 +275,7 @@
   }
 
   // The uploaded icons that are not in the chosen saved font yet — the ones Generate will add.
-  function baseNames() { var m = {}; wf.base.forEach(function (ic) { m[ic.name] = true; }); return m; }
+  function baseNames() { var m = {}; wf.base.forEach(function (ic) { m[nameKey(ic.name)] = true; }); return m; }
 
   // What an icon LOOKS like, whatever it is called: its viewBox and the geometry of every drawn shape (numbers
   // rounded, spacing ignored, clip frames left out). Two icons with the same key are the same drawing.
@@ -308,7 +312,7 @@
     var have = baseNames(), drawn = {};
     wf.base.forEach(function (ic) { var k = drawKey(ic.svgText); if (k && !drawn[k]) drawn[k] = ic.name; });
     var rows = wf.icons.map(function (ic) {
-      if (have[ic.name]) return { icon: ic, skip: 'already in font' };
+      if (have[nameKey(ic.name)]) return { icon: ic, skip: 'already in font' };
       var k = drawKey(ic.svgText);
       if (k && drawn[k]) return { icon: ic, skip: 'same drawing as ' + drawn[k] };
       if (k) drawn[k] = ic.name;
@@ -568,12 +572,12 @@
 
   function addIcons(list) {
     var have = {};
-    wf.icons.forEach(function (ic) { have[ic.name] = true; });
+    wf.icons.forEach(function (ic) { have[nameKey(ic.name)] = true; });
     var twice = 0;
     (list || []).forEach(function (ic) {
       if (!ic || !ic.svgText) return;
-      if (have[ic.name]) { twice++; return; }
-      have[ic.name] = true;
+      if (have[nameKey(ic.name)]) { twice++; return; }
+      have[nameKey(ic.name)] = true;
       wf.icons.push({ name: ic.name, svgText: ic.svgText });
     });
     if (twice) showToast(plural(twice, 'icon') + ' with a name already in the list ' + (twice === 1 ? 'was' : 'were') + ' not added again', 3200);
@@ -665,11 +669,22 @@
 
   // ── Font grid (live preview drawn with the generated font) ───────────────
 
+  // An icon in several colours (or with a moving part) is several glyphs over each other. Two layers are the
+  // :before and :after of ONE element; from three layers on, every further layer is an inner <span class="pathN">.
+  // (Always a span: an inner <i> is italic, and the browser slants the glyph.)
+  function layerTags(name) {
+    var list = (wf.result && wf.result.glyphs) || [], g = null;
+    for (var i = 0; i < list.length; i++) if (list[i].name === name) { g = list[i]; break; }
+    var layers = (g && g.layers) || [];
+    if (layers.length < 2) return '';
+    return layers.map(function (l, n) { return '<span class="path' + (n + 2) + '"></span>'; }).join('');
+  }
+
   function renderFontGrid(fontName, icons) {
     $('#wfFontGrid').html(icons.map(function (name) {
       var cls = fontName + '-' + name;
       return '<div class="wf-icon-card' + (name === wf.pick ? ' wf-card-picked' : '') + '" data-wfclass="' + esc(cls) + '" data-wfname="' + esc(name) + '" title="Click to copy the span code">' +
-        '<div class="wf-icon-card-preview"><i class="' + esc(cls) + '"></i></div>' +
+        '<div class="wf-icon-card-preview"><i class="' + esc(cls) + '">' + layerTags(name) + '</i></div>' +
         '<span class="wf-icon-card-name">' + esc(name) + '</span>' +
       '</div>';
     }).join(''));
@@ -677,7 +692,7 @@
 
   // ── Code panel: span, CSS, sprite ────────────────────────────────────────
 
-  function spanCode(d, name) { return '<span class="' + d.fontName + '-' + name + '"></span>'; }
+  function spanCode(d, name) { return '<span class="' + d.fontName + '-' + name + '">' + layerTags(name) + '</span>'; }
   function codeText(tab) {
     var d = wf.result;
     if (!d) return '';
@@ -779,6 +794,7 @@
       var skip = data.skipped || [], fail = data.failed || [];
       if (s.version === 1 && !s.shared) parts.push('It is private: only you and admins see it. Use <b>Share</b> on the Saved WebFonts page to share it with all users or with specific users.');
       if (skip.length) parts.push(plural(skip.length, 'icon') + ' skipped (already in the font, or a duplicate drawing): ' + esc(skip.slice(0, 8).map(function (x) { return x.name; }).join(', ')) + (skip.length > 8 ? '…' : ''));
+      if ((data.still || []).length) parts.push('<span class="wf-note-warn">' + plural(data.still.length, 'icon') + ' with a “draw line” animation stand still in the font (a glyph cannot draw a line): ' + esc(data.still.join(', ')) + '</span>');
       if (fail.length) parts.push('<span class="wf-note-warn">' + plural(fail.length, 'icon') + ' left out — nothing to draw in a font (no filled shape and no stroke): ' + esc(fail.map(function (x) { return x.name; }).join(', ')) + '</span>');
     } else {
       parts.push('<b>' + esc(data.fontName) + ' v' + data.version + '</b>' + (data.version !== s.version ? ' (latest is v' + s.version + ')' : '') +
@@ -850,15 +866,15 @@
     var q = pick.q.toLowerCase();
     var state = classify();
     var taken = baseNames(), drawn = {};
-    wf.icons.forEach(function (ic) { taken[ic.name] = true; });
+    wf.icons.forEach(function (ic) { taken[nameKey(ic.name)] = true; });
     Object.keys(state.drawn).forEach(function (k) { drawn[k] = state.drawn[k]; });
 
     var shown = list.filter(function (ic) {
-      return (pick.stage === 'all' || ic.stage === pick.stage) && (!q || ic.name.indexOf(q) >= 0);
+      return (pick.stage === 'all' || ic.stage === pick.stage) && (!q || ic.name.toLowerCase().indexOf(q) >= 0);
     });
     var free = 0;
     var html = shown.map(function (ic) {
-      var why = taken[ic.name] ? 'already added' : '';
+      var why = taken[nameKey(ic.name)] ? 'already added' : '';
       if (!why) { var same = drawn[drawKey(ic.svgText)]; if (same) why = 'same drawing as ' + same; }
       if (why) delete pick.sel[ic.id]; else free++;
       var on = !!pick.sel[ic.id];

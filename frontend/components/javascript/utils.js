@@ -310,7 +310,7 @@
       previewAttrs += ' fill="none"';
     }
     var defs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-    var style = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+    var style = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
     var svg = '<svg xmlns="' + SVG_NAMESPACE + '" viewBox="' +
       icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
       '" width="48" height="48"' + previewAttrs + '>' + defs + style + icon.svgContent + '</svg>';
@@ -792,7 +792,7 @@
         svgAttrs += ' fill="none" stroke="' + SF.escapeAttr(icon.rootStroke) + '"';
       }
       var defs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-      var style = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+      var style = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
 
       var svgStr = '<svg xmlns="' + SVG_NAMESPACE + '" viewBox="' +
         icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
@@ -1000,7 +1000,7 @@
         // Build inline SVG preview
         var previewAttrs = SF.buildPreviewAttrs(icon);
         var defs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-        var style = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+        var style = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
         var preview = '<svg xmlns="' + SVG_NAMESPACE + '" viewBox="' +
           icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
           '"' + previewAttrs + '>' + defs + style + icon.svgContent + '</svg>';

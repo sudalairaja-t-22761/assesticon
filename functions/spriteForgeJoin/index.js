@@ -1516,6 +1516,15 @@ function wfSanitizeName(raw, fallback) {
         .toLowerCase().replace(/-+/g, "-").replace(/^-+|-+$/g, "") || fallback || "icon";
 }
 
+// An icon's name in a web font: the name it was uploaded with — capitals and "_" stay. Only what a CSS class cannot
+// hold (spaces, dots, other signs) becomes "-". (The FONT's name goes through wfSanitizeName and stays lower case.)
+function wfIconName(raw) {
+    return String(raw || "").replace(/\.svg$/i, "").replace(/[^a-zA-Z0-9_-]/g, "-")
+        .replace(/-+/g, "-").replace(/^-+|-+$/g, "") || "icon";
+}
+// Names that differ only in capitals are one icon: "Mail" and "mail" cannot both be in a font.
+const wfNameKey = (name) => String(name || "").toLowerCase();
+
 const { evenOddToNonZero: wfEvenOddToNonZero } = require("./lib/font-winding");
 
 function wfPrepSvg(svgText) {
@@ -1696,12 +1705,12 @@ function wfIncomingIcons(mode, files, bundle) {
         let list = [];
         try { list = JSON.parse(bundle); } catch (_) { list = []; }
         for (const ic of Array.isArray(list) ? list : []) {
-            if (ic && typeof ic.svg === "string" && /<svg[\s>]/i.test(ic.svg)) out.push({ name: wfSanitizeName(ic.name), svg: ic.svg });
+            if (ic && typeof ic.svg === "string" && /<svg[\s>]/i.test(ic.svg)) out.push({ name: wfIconName(ic.name), svg: ic.svg });
         }
     }
     if (!files.length) return out;
     if (mode !== "sprite") {
-        for (const file of files) out.push({ name: wfSanitizeName(file.originalname.replace(/\.svg$/i, "")), svg: file.buffer.toString("utf8") });
+        for (const file of files) out.push({ name: wfIconName(file.originalname), svg: file.buffer.toString("utf8") });
         return out;
     }
     const $ = cheerio.load(files[0].buffer.toString("utf8"), { xmlMode: true });
@@ -1717,19 +1726,40 @@ function wfIncomingIcons(mode, files, bundle) {
             const href = ($(use).attr("href") || $(use).attr("xlink:href") || "").replace(/^#/, "");
             if (href && elById[href]) $(use).replaceWith($(elById[href]).clone());
         });
-        out.push({ name: wfSanitizeName(rawId), svg: `<svg${nsAttr} viewBox="${$(sym).attr("viewBox") || "0 0 24 24"}">${$sym.html() || ""}</svg>` });
+        out.push({ name: wfIconName(rawId), svg: `<svg${nsAttr} viewBox="${$(sym).attr("viewBox") || "0 0 24 24"}">${$sym.html() || ""}</svg>` });
     });
     $("svg > path[id], svg > g[id]").each((_, el) => {
         const rawId = $(el).attr("id");
         if (!rawId || WF_SKIP_ID.test(rawId)) return;
         const rootVb = $("svg").attr("viewBox") || `0 0 ${parseFloat($("svg").attr("width")) || 24} ${parseFloat($("svg").attr("height")) || 24}`;
-        out.push({ name: wfSanitizeName(rawId), svg: `<svg${nsAttr} viewBox="${rootVb}">${$.html(el)}</svg>` });
+        out.push({ name: wfIconName(rawId), svg: `<svg${nsAttr} viewBox="${rootVb}">${$.html(el)}</svg>` });
     });
     return out;
 }
 
+// Codes of the extra colour layers of an icon (the icons themselves start at 0xe001 and stay far below).
+const WF_LAYER_FIRST = 0xf000, WF_LAYER_LAST = 0xf8ff;
+
+// What the page and the style sheet need to know of one icon: its code, and its colour layers when it has any.
+//   { name, cp, color?, opacity?, layers?: [{ cp, color?, opacity? }] }   — layers = the 2nd, 3rd … layer
+function wfGlyphInfo(ic) {
+    const g = { name: ic.name, cp: ic.cp.toString(16) };
+    const ls = Array.isArray(ic.layers) ? ic.layers : [];
+    if (ls[0]) { if (ls[0].color) g.color = ls[0].color; if (ls[0].opacity != null) g.opacity = ls[0].opacity; }
+    if (ls.length > 1) g.layers = ls.slice(1).map(l => Object.assign({}, l, { cp: Number(l.cp).toString(16) }));
+    return g;
+}
+// The icon as HTML. One or two layers need ONE element (the layers are its :before and :after); with three or more
+// layers every further layer is an inner <span class="pathN">. (Inner elements are spans, never <i>: an <i> is
+// italic by itself, and a browser slants a glyph to fake the italic.)
+const wfInner = (g) => ((g.layers || []).length > 1 ? g.layers.map((_, i) => `<span class="path${i + 2}"></span>`).join("") : "");
+const wfGlyphTag = (tag, cls, g) => `<${tag} class="${cls}">${wfInner(g)}</${tag}>`;
+// The selector of the layer after the first: i = 0 for the 2nd layer.
+const wfLayerSel = (fontName, g, i) => (g.layers.length === 1 ? `.${fontName}-${g.name}:after` : `.${fontName}-${g.name} .path${i + 2}:before`);
+
 function wfCssAndPreview(fontName, glyphs, has) {
     const ts       = Date.now();
+    const still    = [];   // every animated selector: switched off for people who ask for reduced motion
     const srcParts = [
         has.eot   ? `url("${fontName}.eot?t=${ts}#iefix") format("embedded-opentype")` : null,
         has.woff2 ? `url("${fontName}.woff2?t=${ts}") format("woff2")`  : null,
@@ -1747,10 +1777,30 @@ function wfCssAndPreview(fontName, glyphs, has) {
         `  font-weight: normal;`, `  font-variant: normal;`, `  text-transform: none;`,
         `  line-height: 1;`, `  -webkit-font-smoothing: antialiased;`,
         `  -moz-osx-font-smoothing: grayscale;`, `}`, ``,
-        ...glyphs.map(g => `.${fontName}-${g.name}:before { content: "\\${g.cp}"; }`)
-    ].filter(l => l !== null).join("\n");
+        ...glyphs.map(g => {
+            const look = (l) => (l.color ? ` color: ${l.color};` : "") + (l.opacity != null ? ` opacity: ${l.opacity};` : "");
+            // An animated icon: its @keyframes get a name of their own in this font; what moves is the icon's element
+            // (the whole icon) or the :before of one layer. A transform needs a box, hence inline-block.
+            const mo = g.motion || { layers: [], keyframes: {} };
+            const kf = (name) => `${fontName}-${g.name}-${name}`.replace(/[^\w-]/g, "");
+            const move = (a) => {
+                if (!a) return "";
+                still.push(a.sel);
+                const value = a.value.split(/\s+/).map(t => (t === a.name ? kf(a.name) : t)).join(" ");
+                return ` display: inline-block; animation: ${value}; transform-origin: ${a.origin};`;
+            };
+            const at = (a, sel) => (a ? Object.assign({ sel }, a) : null);
+            const rows = Object.keys(mo.keyframes).map(name => `@keyframes ${kf(name)} { ${mo.keyframes[name]} }`);
+            if (mo.whole) rows.push(`.${fontName}-${g.name} {${move(at(mo.whole, `.${fontName}-${g.name}`))} }`);
+            rows.push(`.${fontName}-${g.name}:before { content: "\\${g.cp}";${look(g)}${move(at(mo.layers[0], `.${fontName}-${g.name}:before`))} }`);
+            // a further colour layer is drawn over the first: one glyph back (every glyph is 1em wide)
+            (g.layers || []).forEach((l, i) => rows.push(`${wfLayerSel(fontName, g, i)} { content: "\\${l.cp}"; margin-left: -1em;${look(l)}${move(at(mo.layers[i + 1], wfLayerSel(fontName, g, i)))} }`));
+            return rows.join("\n");
+        }),
+        () => (still.length ? `@media (prefers-reduced-motion: reduce) {\n  ${still.join(",\n  ")} { animation: none; }\n}` : null)
+    ].map(l => (typeof l === "function" ? l() : l)).filter(l => l !== null).join("\n");
 
-    const previewHtml = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${fontName}</title><link rel="stylesheet" href="${fontName}.css"><style>body{font-family:-apple-system,sans-serif;padding:24px;background:#f8f9fa;margin:0}h1{color:#1a1a2e;margin-bottom:4px}.sub{color:#666;margin-bottom:24px;font-size:14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:12px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px 8px;text-align:center;cursor:pointer;transition:all .15s}.card:hover{box-shadow:0 4px 16px rgba(0,0,0,.1);border-color:#6366f1}.card i{font-size:28px;display:block;margin-bottom:8px;color:#374151}.card span{font-size:10px;color:#6b7280;display:block;word-break:break-all}.t{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(100px);background:#1e293b;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;transition:transform .2s;pointer-events:none}.t.show{transform:translateX(-50%) translateY(0)}</style></head><body><h1>${fontName}</h1><p class="sub">${glyphs.length} icon${glyphs.length !== 1 ? "s" : ""} &mdash; click to copy class</p><div class="grid">${glyphs.map(g => `<div class="card" onclick="cp('${fontName} ${fontName}-${g.name}')"><i class="${fontName} ${fontName}-${g.name}"></i><span>${g.name}</span></div>`).join("")}</div><div class="t" id="t">Copied!</div><script>function cp(c){navigator.clipboard.writeText(c).catch(function(){var x=document.createElement("textarea");x.value=c;document.body.appendChild(x);x.select();document.execCommand("copy");document.body.removeChild(x)});var t=document.getElementById("t");t.classList.add("show");setTimeout(function(){t.classList.remove("show")},2000)}</script></body></html>`;
+    const previewHtml = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${fontName}</title><link rel="stylesheet" href="${fontName}.css"><style>body{font-family:-apple-system,sans-serif;padding:24px;background:#f8f9fa;margin:0}h1{color:#1a1a2e;margin-bottom:4px}.sub{color:#666;margin-bottom:24px;font-size:14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:12px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:16px 8px;text-align:center;cursor:pointer;transition:all .15s}.card:hover{box-shadow:0 4px 16px rgba(0,0,0,.1);border-color:#6366f1}.card i{font-size:28px;display:block;margin-bottom:8px;color:#374151}.card i span{font-size:inherit}.card span.n{font-size:10px;color:#6b7280;display:block;word-break:break-all}.t{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(100px);background:#1e293b;color:#fff;padding:10px 20px;border-radius:8px;font-size:14px;transition:transform .2s;pointer-events:none}.t.show{transform:translateX(-50%) translateY(0)}</style></head><body><h1>${fontName}</h1><p class="sub">${glyphs.length} icon${glyphs.length !== 1 ? "s" : ""} &mdash; click to copy class</p><div class="grid">${glyphs.map(g => `<div class="card" onclick="cp('${fontName}-${g.name}')">${wfGlyphTag("i", `${fontName}-${g.name}`, g)}<span class="n">${g.name}</span></div>`).join("")}</div><div class="t" id="t">Copied!</div><script>function cp(c){navigator.clipboard.writeText(c).catch(function(){var x=document.createElement("textarea");x.value=c;document.body.appendChild(x);x.select();document.execCommand("copy");document.body.removeChild(x)});var t=document.getElementById("t");t.classList.add("show");setTimeout(function(){t.classList.remove("show")},2000)}</script></body></html>`;
 
     return { css, previewHtml };
 }
@@ -1830,20 +1880,20 @@ app.post("/generate", wfUploadFiles, async (req, res) => {
         if (!incoming.length && !(entry && strokeChanged)) return res.status(400).json({ error: "No SVG files received" });
 
         // Which uploaded icons are new.
-        const inFont = new Set(existing.map(i => i.name));
+        const inFont = new Set(existing.map(i => wfNameKey(i.name)));
         const drawn = new Map(); // what an icon looks like → its name
         existing.forEach(i => { const k = wfLib.drawKey(i.svg); if (k && !drawn.has(k)) drawn.set(k, i.name); });
         const seen = new Set();
         const skipped = [];
         let fresh = [];
         for (const ic of incoming) {
-            if (inFont.has(ic.name)) { skipped.push({ name: ic.name, reason: "already in font" }); continue; }
-            if (seen.has(ic.name)) { skipped.push({ name: ic.name, reason: "same name twice in this upload" }); continue; }
+            if (inFont.has(wfNameKey(ic.name))) { skipped.push({ name: ic.name, reason: "already in font" }); continue; }
+            if (seen.has(wfNameKey(ic.name))) { skipped.push({ name: ic.name, reason: "same name twice in this upload" }); continue; }
             // the same drawing under another name is a duplicate too
             const key = wfLib.drawKey(ic.svg);
             if (key && drawn.has(key)) { skipped.push({ name: ic.name, reason: "same drawing as " + drawn.get(key), sameAs: drawn.get(key) }); continue; }
             if (key) drawn.set(key, ic.name);
-            seen.add(ic.name); fresh.push(ic);
+            seen.add(wfNameKey(ic.name)); fresh.push(ic);
         }
         // A drawing with nothing filled and nothing stroked has no outline to put in a font: it is left out and named.
         const failed = [];
@@ -1875,14 +1925,44 @@ app.post("/generate", wfUploadFiles, async (req, res) => {
         // A font has no strokes: an icon drawn with strokes goes in as the outline of its strokes, at the width
         // chosen for it, else for the font, else as drawn. Icons without strokes keep their own curves.
         const widthFor = (ic) => (ic.sw != null ? ic.sw : fontStroke);
-        const build = (icons, n) => wfLib.buildFont({
-            fontName, dir: path.join(tmpDir, String(n)),
-            glyphs: icons.map(ic => ({ name: ic.name, cp: ic.cp, svg: wfStroke.outline(ic.svg, widthFor(ic)) || wfPrepSvg(ic.svg) }))
-        });
+        // A glyph has one colour: an icon in several colours is several glyphs laid over each other (its first layer
+        // has the icon's own code, the others get codes from WF_LAYER_FIRST on, given anew at every build). Every
+        // layer sits in a frame put around the drawing, so the empty border of an icon file does not shrink it.
+        // Animations of the icons (not kept with the icon: they are read from its SVG at every build)
+        const motion = new Map();   // icon name → { whole, layers: [anim | null], keyframes, unsupported }
+        const build = (icons, n) => {
+            const list = [];
+            let layerCode = WF_LAYER_FIRST;
+            for (const ic of icons) {
+                let layers = wfStroke.layersOf(ic.svg, widthFor(ic));
+                if (!layers || !layers.length) layers = [{ color: "", opacity: 1, svg: wfPrepSvg(ic.svg) }];
+                if (layerCode + layers.length - 1 > WF_LAYER_LAST) layers = [{ color: "", opacity: 1, svg: wfStroke.outline(ic.svg, widthFor(ic)) || wfPrepSvg(ic.svg) }];
+                const info = layers.map((l, i) => {
+                    const cp = i === 0 ? ic.cp : layerCode++;
+                    list.push({ name: i === 0 ? ic.name : `${ic.name}.p${i + 1}`, cp, svg: l.svg });
+                    const row = { cp };
+                    if (l.color) row.color = l.color;
+                    if (l.opacity < 1) row.opacity = l.opacity;
+                    return row;
+                });
+                // kept with the icon (icons.json) only when there is something to say: colours, or more than one layer
+                if (info.length > 1 || info[0].color || info[0].opacity != null) ic.layers = info; else delete ic.layers;
+                if (layers.whole || layers.some(l => l.anim) || layers.unsupported) {
+                    motion.set(ic.name, { whole: layers.whole || null, layers: layers.map(l => l.anim || null), keyframes: layers.keyframes || {}, unsupported: layers.unsupported || 0 });
+                }
+            }
+            return wfLib.buildFont({ fontName, dir: path.join(tmpDir, String(n)), glyphs: list });
+        };
         const all  = existing.concat(fresh);
         const bufs = await build(all, 1);
 
-        const glyphs = all.map(ic => ({ name: ic.name, cp: ic.cp.toString(16) }));
+        const glyphs = all.map(ic => {
+            const g = wfGlyphInfo(ic), mo = motion.get(ic.name);
+            if (mo && (mo.whole || mo.layers.some(Boolean))) g.motion = mo;
+            return g;
+        });
+        // an animation a glyph cannot show (a line being drawn): the icon is in the font, standing still
+        const still = all.filter(ic => (motion.get(ic.name) || {}).unsupported).map(ic => ic.name);
         const { css, previewHtml } = wfCssAndPreview(fontName, glyphs, { eot: true, woff2: true, woff: true, ttf: true, svg: true });
         // the sprite keeps real strokes, at the same widths as the font
         const sprite = wfLib.buildSprite(all.map(ic => (widthFor(ic) != null ? { name: ic.name, svg: wfStroke.withStrokeWidth(ic.svg, widthFor(ic)) } : ic)));
@@ -1922,14 +2002,16 @@ app.post("/generate", wfUploadFiles, async (req, res) => {
 
         res.json({
             fontName, icons: glyphs.map(g => g.name), glyphs, css, previewHtml, sprite,
-            added: fresh.map(ic => ic.name), skipped, failed,
+            added: fresh.map(ic => ic.name), skipped, failed, still,
             stroke: fontStroke, iconStroke: all.reduce((m, ic) => { if (ic.sw != null) m[ic.name] = ic.sw; return m; }, {}),
             saved: wfPublic(saved, viewer),
             fonts: { woff2: wfB64(bufs.woff2), woff: wfB64(bufs.woff), ttf: wfB64(bufs.ttf), eot: wfB64(bufs.eot), svg: wfB64(bufs.svg) }
         });
     } catch (err) {
-        console.error("[webfont]", err);
-        res.status(500).json({ error: err.message || "Font generation failed" });
+        // the font builder puts a glyph's whole path in its message: only the reason is shown
+        const msg = String(err.message || "Font generation failed").replace(/,?\s*d="[\s\S]*$/, ")");
+        console.error("[webfont]", msg);
+        res.status(500).json({ error: msg.slice(0, 400) });
     } finally {
         fsAsync.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -1950,7 +2032,7 @@ app.get("/webfont/:id", async (req, res) => {
             [`${n}.woff2`, `${n}.woff`, `${n}.ttf`, `${n}.eot`, `${n}.svg`, `${n}.css`, `${n}_preview.html`, `${n}-sprite.svg`].map(f => store.readFile(entry, ver.v, f)));
         let sources = [];
         try { sources = await store.loadIcons(entry, ver.v); } catch (e) { console.warn("[webfont] icons unreadable:", e.message); }
-        const glyphs = sources.map(ic => ({ name: ic.name, cp: ic.cp.toString(16) }));
+        const glyphs = sources.map(wfGlyphInfo);
         res.json({
             fontName: n, version: ver.v, icons: glyphs.map(g => g.name), glyphs, sources,
             stroke: ver.stroke != null ? ver.stroke : null,

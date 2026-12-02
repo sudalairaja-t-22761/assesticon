@@ -49,9 +49,9 @@
     function buildCard(icon, index) {
       var previewAttrs = SF.buildPreviewAttrs(icon);
       var previewDefs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
-      var previewStyle = icon.styleContent ? '<style>' + icon.styleContent + '</style>' : '';
+      var previewStyle = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
 
-      var previewSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="' +
+      var previewSvg = '<svgviewBox="' +
         icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
         '" width="40" height="40"' + previewAttrs + '>' + previewDefs + previewStyle + icon.svgContent + '</svg>';
 
@@ -208,7 +208,7 @@
    */
   SF.buildSpritePreview = function (dims) {
     var svgParts = [];
-    svgParts.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + dims.width + '" height="' + dims.height + '" viewBox="0 0 ' + dims.width + ' ' + dims.height + '">');  
+    svgParts.push('<svgwidth="' + dims.width + '" height="' + dims.height + '" viewBox="0 0 ' + dims.width + ' ' + dims.height + '">');  
 
     var previewDefs = '';
     var previewStyles = '';

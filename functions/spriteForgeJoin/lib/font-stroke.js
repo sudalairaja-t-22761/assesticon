@@ -43,7 +43,35 @@ function prop(el, name) {
     }
     return null;
 }
-const isNone = (v) => !v || /^(none|transparent)$/i.test(v);
+// White is "no ink" in a one-colour glyph: the CRM icons put white shapes (fill="var(--zcicn-color-white)") behind
+// their lines, and drawn as ink they turned every such icon into a solid blob.
+const isWhite = (v) => /^(white|#fff|#ffffff|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))$/i.test(v) || /^var\(\s*--[\w-]*white[\w-]*\s*[,)]/i.test(v);
+const isBlank = (v) => !v || /^(none|transparent)$/i.test(v);
+const isNone = (v) => isBlank(v) || isWhite(String(v).trim());
+// "var(--icon-stroke, 1.5)" → "1.5": a variable cannot be read here, its fallback can
+const plain = (v) => { const m = /^var\(\s*--[\w-]+\s*,\s*([^)]+)\)/i.exec(String(v == null ? "" : v).trim()); return m ? m[1].trim() : v; };
+
+/**
+ * The CRM sprite pattern: <g class="strokeWQZCI"> / <path class="strokeWQZCI" stroke="var(--zcicn-color-baseStroke)">.
+ * fill:none, stroke-width 1.5 and the round caps and joins are in the SPRITE's style sheet, which an icon taken out
+ * of the sprite does not carry — without them every line icon was filled black. They are written onto the elements
+ * that have the class (when the icon brings no rule for the class itself).
+ */
+const PATTERN_CLASS = "strokeWQZCI";
+const PATTERN_LOOK = "fill:none;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round";
+function applyPattern($) {
+    const css = $("style").toArray().map(el => $(el).text()).join("\n");
+    if (new RegExp("\\." + PATTERN_CLASS + "\\s*\\{").test(css)) return false;   // applyCss reads the icon's own rule
+    let found = false;
+    $("[class]").each((_, el) => {
+        const a = el.attribs;
+        if (!String(a.class).split(/\s+/).includes(PATTERN_CLASS)) return;
+        found = true;
+        // on a shape the class's fill:none and width win over its attributes; on a group they are what it hands down
+        a.style = [a.style, PATTERN_LOOK].filter(Boolean).join(";");
+    });
+    return found;
+}
 
 /**
  * Illustrator and other tools put the look of an icon in a <style> block with classes (.st1 { fill: none;
@@ -51,8 +79,30 @@ const isNone = (v) => !v || /^(none|transparent)$/i.test(v);
  * name (as inline style, after any style the element has itself), so the rest of this file sees them.
  * Understood: .class, tag, #id, tag.class, *, and lists of those; anything else is left alone.
  */
+// A style sheet without its @-rules, and its @keyframes by name. (@media blocks hold rules that must not be read
+// as the icon's look: "@media (prefers-reduced-motion) { .x { animation: none } }".)
+function splitCss(css) {
+    css = String(css || "").replace(/\/\*[\s\S]*?\*\//g, "");
+    const keyframes = {};
+    let plain = "", i = 0;
+    while (i < css.length) {
+        const at = css.indexOf("@", i);
+        if (at < 0) { plain += css.slice(i); break; }
+        plain += css.slice(i, at);
+        const open = css.indexOf("{", at), semi = css.indexOf(";", at);
+        if (open < 0 || (semi >= 0 && semi < open)) { i = semi < 0 ? css.length : semi + 1; continue; }
+        let depth = 1, j = open + 1;
+        while (j < css.length && depth) { if (css[j] === "{") depth++; else if (css[j] === "}") depth--; j++; }
+        const m = /^@(?:-webkit-)?keyframes\s+([\w-]+)/.exec(css.slice(at, open).trim());
+        if (m) keyframes[m[1]] = css.slice(open + 1, j - 1).trim();
+        i = j;
+    }
+    return { keyframes, plain };
+}
+const styleText = ($) => $("style").toArray().map(el => $(el).text()).join("\n");
+
 function applyCss($) {
-    const css = $("style").toArray().map(el => $(el).text()).join("\n").replace(/\/\*[\s\S]*?\*\//g, "");
+    const css = splitCss(styleText($)).plain;
     if (!css.trim()) return false;
     const rules = [];
     const re = /([^{}]+)\{([^{}]*)\}/g;
@@ -321,18 +371,22 @@ const r3 = (v) => { const s = (Math.round(v * 100) / 100).toString(); return s =
  * svgText redrawn with its strokes as outlines. `width` (a number) replaces every drawn stroke-width; null keeps
  * each stroke as drawn. Returns null when the drawing has no stroke (nothing to do) or cannot be read.
  */
-function outline(svgText, width) {
+function outline(svgText, width, onlyMisplaced) {
     if (!SVGPathData) return null;
     try {
         const $ = cheerio.load(noXml(svgText), { xmlMode: true });
         const $svg = $("svg").first();
         if (!$svg.length) return null;
-        const styled = applyCss($);
+        const styled = applyPattern($) | applyCss($);
         const els = $svg.find(SHAPES).toArray().filter(el => !$(el).closest("clipPath, mask, defs, symbol, pattern, marker").length
             && String(prop(el, "display") || "").toLowerCase() !== "none" && String(prop(el, "visibility") || "").toLowerCase() !== "hidden");
-        const strokeWidthOf = (el) => (isNone(prop(el, "stroke")) ? 0 : (width != null ? width : num(prop(el, "stroke-width"), 1)));
+        // an icon drawn ONLY in white (made for dark backgrounds) is ink all the same
+        const paint = (el) => [prop(el, "fill") || "black", prop(el, "stroke")];
+        const whiteOnly = !els.some(el => paint(el).some(v => !isBlank(v) && !isWhite(String(v).trim())));
+        const isNone = whiteOnly ? isBlank : (v) => isBlank(v) || isWhite(String(v).trim());
+        const strokeWidthOf = (el) => (isNone(prop(el, "stroke")) ? 0 : (width != null ? width : num(plain(prop(el, "stroke-width")), 1)));
         // nothing stroked and no style sheet: the caller's own path keeps the curves of a plain filled icon
-        if (!styled && !els.some(el => strokeWidthOf(el) > 0)) return null;
+        if (!onlyMisplaced && !styled && !els.some(el => strokeWidthOf(el) > 0)) return null;
 
         const vbAttr = $svg.attr("viewBox");
         const vb = vbAttr ? vbAttr.split(/[\s,]+/).map(Number) : [0, 0, num($svg.attr("width"), 24), num($svg.attr("height"), 24)];
@@ -367,6 +421,27 @@ function outline(svgText, width) {
             }
         }
         if (!contours.length) return null;
+        // A drawing that lies far outside its own frame (an icon cut from a sprite, a wrong viewBox) would overflow
+        // the font's coordinates ("yMax … out of bounds"): the frame is put around the drawing instead.
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const c of contours) for (const p of c) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+        const bw = vb[2] || size, bh = vb[3] || size;
+        const misplaced = x0 < vb[0] - bw || x1 > vb[0] + 2 * bw || y0 < vb[1] - bh || y1 > vb[1] + 2 * bh;
+        if (misplaced) {
+            // the frame keeps its size, so the icon stays as large as its neighbours — unless the drawing is bigger
+            // than the frame, or so small in it that the frame's size cannot be right
+            const box = Math.max(x1 - x0, y1 - y0) || size;
+            const side = box > size ? box : box < size / 4 ? box * 1.2 : size;
+            vb[0] = (x0 + x1) / 2 - side / 2; vb[1] = (y0 + y1) / 2 - side / 2; vb[2] = vb[3] = side;
+            // the frame starts at 0 0: not every font builder honours a viewBox that starts elsewhere
+            for (const c of contours) for (const p of c) { p[0] -= vb[0]; p[1] -= vb[1]; }
+            vb[0] = vb[1] = 0;
+        } else if (onlyMisplaced) return null;
+        else if (vb[0] || vb[1]) {
+            // an icon cut from a sprite keeps the sprite's coordinates (viewBox="4 471 16 16"): the frame starts at 0 0
+            for (const c of contours) for (const p of c) { p[0] -= vb[0]; p[1] -= vb[1]; }
+            vb[0] = vb[1] = 0;
+        }
         const d = contours.map(c => "M" + c.map(p => r3(p[0]) + " " + r3(p[1])).join("L") + "Z").join("");
         return `<svg xmlns="${NS.SVG}" viewBox="${vb.join(" ")}"><path d="${d}"/></svg>`;
     } catch (e) {
@@ -379,8 +454,8 @@ function outline(svgText, width) {
 function hasStroke(svgText) {
     try {
         const $ = cheerio.load(noXml(svgText), { xmlMode: true });
-        applyCss($);
-        return $("svg").first().find(SHAPES).toArray().some(el => !$(el).closest("clipPath, mask, defs").length && !isNone(prop(el, "stroke")));
+        applyPattern($); applyCss($);
+        return $("svg").first().find(SHAPES).toArray().some(el => !$(el).closest("clipPath, mask, defs").length && !isBlank(prop(el, "stroke")));
     } catch (_) { return false; }
 }
 
@@ -416,4 +491,232 @@ function widthOf(v) {
     return Number.isFinite(n) && n >= 0.1 && n <= 20 ? Math.round(n * 100) / 100 : null;
 }
 
-module.exports = { outline, hasStroke, withStrokeWidth, widthOf, INHERITED };
+// ── colours: a font glyph has one colour, so an icon in several colours becomes several glyphs laid over each other ──
+const NAMED = { black: "000000", white: "ffffff", red: "ff0000", green: "008000", blue: "0000ff", yellow: "ffff00", orange: "ffa500",
+    purple: "800080", pink: "ffc0cb", brown: "a52a2a", gray: "808080", grey: "808080", silver: "c0c0c0", navy: "000080", teal: "008080",
+    maroon: "800000", olive: "808000", lime: "00ff00", aqua: "00ffff", cyan: "00ffff", fuchsia: "ff00ff", magenta: "ff00ff", gold: "ffd700" };
+const hex2 = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+/** A paint as { color: "#rrggbb" | "" (the text colour: currentColor, a variable), alpha } — null when it draws nothing. */
+function paintOf(v, $, depth) {
+    v = String(v == null ? "" : v).trim();
+    if (isBlank(v)) return null;
+    const low = v.toLowerCase();
+    if (isWhite(v)) return { color: "#ffffff", alpha: 1, soft: /^var\(/i.test(v) };   // soft: the CRM white variable
+    let m = /^#([0-9a-f]{3,8})$/.exec(low);
+    if (m) {
+        let h = m[1];
+        if (h.length === 3 || h.length === 4) h = h.replace(/./g, "$&$&");
+        if (h.length === 6 || h.length === 8) return { color: "#" + h.slice(0, 6), alpha: h.length === 8 ? parseInt(h.slice(6), 16) / 255 : 1 };
+        return { color: "", alpha: 1 };
+    }
+    if (NAMED[low]) return { color: "#" + NAMED[low], alpha: 1 };
+    m = /^rgba?\(([^)]+)\)$/.exec(low);
+    if (m) {
+        const part = m[1].split(/[\s,/]+/).filter(Boolean);
+        const ch = part.slice(0, 3).map(x => (/%$/.test(x) ? parseFloat(x) * 2.55 : parseFloat(x)));
+        if (ch.length === 3 && ch.every(Number.isFinite)) {
+            const al = part[3] == null ? 1 : (/%$/.test(part[3]) ? parseFloat(part[3]) / 100 : parseFloat(part[3]));
+            return { color: "#" + ch.map(hex2).join(""), alpha: Number.isFinite(al) ? al : 1 };
+        }
+    }
+    m = /^url\(\s*["']?#([^"')\s]+)["']?\s*\)/.exec(v);
+    if (m && $ && (depth || 0) < 3) {
+        // a gradient: a glyph has one flat colour — its first stop
+        let grad = $('[id="' + m[1] + '"]').first();
+        for (let i = 0; i < 3 && grad.length && !grad.find("stop").length; i++) {
+            const ref = String(grad.attr("href") || grad.attr("xlink:href") || "").replace(/^#/, "");
+            grad = ref ? $('[id="' + ref + '"]').first() : $();
+        }
+        const stop = grad.find("stop").first();
+        if (stop.length) {
+            const p = paintOf(ownProp(stop[0], "stop-color") || "black", $, (depth || 0) + 1);
+            if (p) return { color: p.color, alpha: p.alpha * num(ownProp(stop[0], "stop-opacity"), 1) };
+        }
+    }
+    return { color: "", alpha: 1 };   // currentColor, var(--…), anything unknown: the colour of the text
+}
+function opacityOf(el) {   // opacity is not inherited: every group on the way up counts
+    let o = 1;
+    for (let n = el; n && n.type === "tag"; n = n.parent) o *= num(ownProp(n, "opacity"), 1);
+    return o;
+}
+
+const MAX_LAYERS = 8;
+const MIN_FILL = 0.7;   // the frame shrinks to the drawing, but not below this part of the icon's own frame: a small
+                        // dot stays a small dot, and line icons keep nearly the same line weight as each other
+
+/**
+ * The icon as the glyph layers of a font: [{ color: "#rrggbb" | "", opacity, svg }] in painting order, all on the
+ * same square frame (viewBox "0 0 side side"). color "" = the text colour. `width` as in outline().
+ *   - every shape is traced (fills, and strokes as outlines), so any kind of SVG gives the drawing it shows;
+ *   - shapes of one colour that follow each other are one layer; another colour starts the next layer;
+ *   - a white backing UNDER everything (the CRM white variable, or a plate over the whole frame) is left out;
+ *     every other white stays, as a white layer;
+ *   - an icon in one colour that is black, a variable or currentColor takes the text colour;
+ *   - the frame is put around the drawing, so the empty border of the icon file does not make the glyph small.
+ * null when nothing can be traced.
+ */
+function layersOf(svgText, width) {
+    if (!SVGPathData) return null;
+    try {
+        const $ = cheerio.load(noXml(svgText), { xmlMode: true });
+        const $svg = $("svg").first();
+        if (!$svg.length) return null;
+        applyPattern($); applyCss($);
+        const els = $svg.find(SHAPES).toArray().filter(el => !$(el).closest("clipPath, mask, defs, symbol, pattern, marker").length
+            && String(prop(el, "display") || "").toLowerCase() !== "none" && String(prop(el, "visibility") || "").toLowerCase() !== "hidden");
+        const vbAttr = $svg.attr("viewBox");
+        const vb = vbAttr ? vbAttr.split(/[\s,]+/).map(Number) : [0, 0, num($svg.attr("width"), 24), num($svg.attr("height"), 24)];
+        const size = Math.max(vb[2] || 24, vb[3] || 24);
+        const tol = size / 1500;
+
+        // CSS animations written in the icon (the Animate icon page writes them so): a part, or a group, with
+        // "animation: <keyframes name> …". What moves is a glyph layer of its own; a group that holds the whole
+        // drawing moves the whole icon.
+        const keyframes = splitCss(styleText($)).keyframes;
+        const animOf = (n) => {
+            const v = ownProp(n, "animation");
+            if (!v || /^none\b/i.test(v)) return null;
+            const name = v.split(/\s+/).find(t => Object.prototype.hasOwnProperty.call(keyframes, t));
+            if (!name) return null;
+            if (/stroke-dash/i.test(keyframes[name])) { unsupported++; return null; }   // a line being drawn: not possible with a glyph
+            return { name, value: v, holder: n, box: /fill-box/i.test(ownProp(n, "transform-box") || "") ? "fill" : "view", at: ownProp(n, "transform-origin") || "" };
+        };
+        let unsupported = 0, whole = null;
+        const seenHolder = new Map(), holders = [];
+        const holderOf = (el) => {   // the part's own animation: the nearest animated element that is not the whole icon
+            for (let n = el; n && n.type === "tag" && n.name !== "svg"; n = n.parent) {
+                if (!seenHolder.has(n)) {
+                    const a = animOf(n);
+                    if (a) { a.id = holders.length + 1; holders.push(a); a.all = n.name === "g" && els.every(e => $(e).closest(n).length); }
+                    seenHolder.set(n, a);
+                }
+                const a = seenHolder.get(n);
+                if (a && a.all) { whole = whole || a; continue; }
+                if (a) return a;
+            }
+            return null;
+        };
+        const geo = new Map();   // element → the points of its geometry, placed
+
+        let items = [];   // { color, alpha, contours, anim } in painting order
+        for (const el of els) {
+            const d = shapeToD(el);
+            if (!d) continue;
+            const m = matrixOf(el);
+            const det = m[0] * m[3] - m[1] * m[2];
+            if (!det) continue;
+            const scale = Math.sqrt(Math.abs(det));
+            const parts = polylines(d, tol / scale);
+            const place = (c) => { const q = c.map(pt => apply(m, pt)); return det < 0 ? q.reverse() : q; };
+            const op = opacityOf(el);
+            const anim = holderOf(el);
+            geo.set(el, parts.map(part => part.pts.map(pt => apply(m, pt))));
+
+            const fill = paintOf(prop(el, "fill") || "black", $);
+            if (fill) {
+                const evenodd = String(prop(el, "fill-rule") || "").toLowerCase() === "evenodd";
+                const cs = fillOf(parts, evenodd, tol / scale).map(place);
+                if (cs.length) items.push({ color: fill.color, alpha: fill.alpha * op * num(prop(el, "fill-opacity"), 1), contours: cs, soft: fill.soft, anim });
+            }
+            const stroke = paintOf(prop(el, "stroke"), $);
+            const w = stroke ? (width != null ? width : num(plain(prop(el, "stroke-width")), 1)) : 0;
+            if (w > 0) {
+                const st = {
+                    width: w,
+                    join: String(prop(el, "stroke-linejoin") || "miter").toLowerCase(),
+                    cap: String(prop(el, "stroke-linecap") || "butt").toLowerCase(),
+                    miter: num(prop(el, "stroke-miterlimit"), 4)
+                };
+                const cs = [];
+                for (const part of parts) strokeOf(part, st, tol / scale).forEach(c => { if (c.length > 2) cs.push(place(c)); });
+                if (cs.length) items.push({ color: stroke.color, alpha: stroke.alpha * op * num(prop(el, "stroke-opacity"), 1), contours: cs, anim });
+            }
+        }
+        items = items.filter(it => it.alpha > 0.01);
+        if (!items.length) return null;
+
+        const white = (it) => it.color === "#ffffff";
+        if (items.every(white)) items.forEach(it => { it.color = ""; });   // drawn only in white: ink all the same
+        else {
+            // White UNDER everything is no ink when it is only a backing: the CRM white variable, or a plate over the
+            // whole frame. Any other white (a stripe of a flag, the letter in a logo) stays, as a white layer.
+            const plate = (it) => {
+                let a0 = Infinity, b0 = Infinity, a1 = -Infinity, b1 = -Infinity;
+                for (const c of it.contours) for (const p of c) { if (p[0] < a0) a0 = p[0]; if (p[0] > a1) a1 = p[0]; if (p[1] < b0) b0 = p[1]; if (p[1] > b1) b1 = p[1]; }
+                return a1 - a0 >= (vb[2] || size) * 0.95 && b1 - b0 >= (vb[3] || size) * 0.95;
+            };
+            while (items.length > 1 && white(items[0]) && (items[0].soft || plate(items[0]))) items.shift();
+        }
+        const paintKey = (it) => it.color + "/" + (Math.round(it.alpha * 100) / 100);
+        if (new Set(items.map(paintKey)).size === 1 && items[0].color === "#000000") items.forEach(it => { it.color = ""; });
+        const keyOf = (it) => paintKey(it) + "/" + (it.anim ? it.anim.id : 0);   // a part that moves is a layer of its own
+
+        // shapes of one colour that follow each other are one layer
+        let layers = [];
+        for (const it of items) {
+            const last = layers[layers.length - 1];
+            if (last && keyOf(last) === keyOf(it)) last.contours.push(...it.contours);
+            else layers.push({ color: it.color, alpha: it.alpha, contours: it.contours.slice(), anim: it.anim });
+        }
+        if (layers.length > MAX_LAYERS) {   // too many: one layer per colour, in the order the colours first appear
+            const by = new Map();
+            for (const l of layers) { const k = keyOf(l); if (by.has(k)) by.get(k).contours.push(...l.contours); else by.set(k, l); }
+            layers = Array.from(by.values());
+            while (layers.length > MAX_LAYERS) { const extra = layers.pop(); layers[layers.length - 1].contours.push(...extra.contours); }
+        }
+
+        // the frame: a square around the drawing
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const l of layers) for (const c of l.contours) for (const p of c) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; }
+        const box = Math.max(x1 - x0, y1 - y0);
+        if (!(box > 0)) return null;
+        const far = x0 < vb[0] - size || x1 > vb[0] + 2 * size || y0 < vb[1] - size || y1 > vb[1] + 2 * size;   // not in its frame at all
+        const side = far ? box : Math.max(box, size * MIN_FILL);
+        const ox = (x0 + x1) / 2 - side / 2, oy = (y0 + y1) / 2 - side / 2;
+        // every glyph on the same 1000 × 1000 frame (the font's own grid): the same icon gives the same glyph in
+        // every build, whatever the other icons are
+        const k = 1000 / side, r1 = (v) => { const t = (Math.round(v * 10) / 10).toString(); return t === "-0" ? "0" : t; };
+        // An animation, in the glyph's terms: distances in em (the frame is 1em), the pivot as a place in the frame.
+        const pct = (v, d) => { v = String(v || "").toLowerCase(); return v === "left" || v === "top" ? 0 : v === "right" || v === "bottom" ? 100 : v === "center" ? 50 : /%$/.test(v) ? parseFloat(v) : d; };
+        const boxOf = (a) => {
+            if (a.box !== "fill") return [vb[0], vb[1], vb[2] || size, vb[3] || size];
+            let a0 = Infinity, b0 = Infinity, a1 = -Infinity, b1 = -Infinity;
+            for (const el of els) {
+                if (el !== a.holder && !$(el).closest(a.holder).length) continue;
+                for (const part of geo.get(el) || []) for (const p of part) { if (p[0] < a0) a0 = p[0]; if (p[0] > a1) a1 = p[0]; if (p[1] < b0) b0 = p[1]; if (p[1] > b1) b1 = p[1]; }
+            }
+            return a0 === Infinity ? [x0, y0, x1 - x0, y1 - y0] : [a0, b0, a1 - a0, b1 - b0];
+        };
+        const usedFrames = {};
+        const em = (v) => { const n = parseFloat(v); return /%\s*$/.test(v) || !Number.isFinite(n) ? String(v).trim() : (n ? r3(n / side) + "em" : "0"); };
+        const inGlyph = (a) => {
+            if (!a) return null;
+            const b = boxOf(a), t = a.at.split(/\s+/).filter(Boolean);
+            // "top" / "left" may come in either order; one value alone is the horizontal one
+            let hx = t[0], hy = t[1];
+            if (/^(top|bottom)$/i.test(hx || "") || /^(left|right)$/i.test(hy || "")) { const sw = hx; hx = hy; hy = sw; }
+            const px = b[0] + b[2] * pct(hx, a.box === "fill" || t.length ? 50 : 0) / 100, py = b[1] + b[3] * pct(hy, a.box === "fill" || t.length ? 50 : 0) / 100;
+            usedFrames[a.name] = keyframes[a.name]
+                .replace(/translate\(([^)]*)\)/gi, (_, v) => "translate(" + v.split(/[\s,]+/).filter(Boolean).map(em).join(",") + ")")
+                .replace(/translate([XY])\(([^)]*)\)/gi, (_, ax, v) => "translate" + ax.toUpperCase() + "(" + em(v) + ")");
+            return { name: a.name, value: a.value, origin: r3((px - ox) / side * 100) + "% " + r3((py - oy) / side * 100) + "%" };
+        };
+        const out = layers.map(l => ({
+            color: l.color, opacity: Math.round(l.alpha * 100) / 100, anim: inGlyph(l.anim),
+            svg: `<svg xmlns="${NS.SVG}" viewBox="0 0 1000 1000"><path d="${l.contours.map(c => "M" + c.map(p => r1((p[0] - ox) * k) + " " + r1((p[1] - oy) * k)).join("L") + "Z").join("")}"/></svg>`
+        }));
+        out.whole = inGlyph(whole);          // the whole icon's animation
+        out.keyframes = usedFrames;          // { name: frames } of the animations above
+        out.unsupported = unsupported;       // animations that a glyph cannot show (a line being drawn)
+        return out;
+    } catch (e) {
+        console.warn("[webfont] layers failed:", e.message);
+        return null;
+    }
+}
+
+// The drawing put inside its frame when it lies far outside it (else null): for icons without strokes.
+const misplaced = (svgText) => outline(svgText, null, true);
+
+module.exports = { outline, layersOf, misplaced, hasStroke, withStrokeWidth, widthOf, INHERITED };

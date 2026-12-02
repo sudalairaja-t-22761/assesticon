@@ -117,7 +117,9 @@ async function buildFont({ fontName, glyphs, dir }) {
     const svgPath = path.join(dir, `${fontName}.svg`);
 
     await new Promise((resolve, reject) => {
-        const stream = new SVGIcons2SVGFontStream({ fontName, fontHeight: 1000, normalize: true, fixedWidth: true, centerHorizontally: true, log() {} });
+        // No centring by the builder: every glyph comes on its own 1000 × 1000 frame with the drawing already placed
+        // in it, and the colour layers of one icon must stay where they are to lie over each other.
+        const stream = new SVGIcons2SVGFontStream({ fontName, fontHeight: 1000, normalize: true, fixedWidth: true, centerHorizontally: false, log() {} });
         stream.pipe(fs.createWriteStream(svgPath)).on("finish", resolve).on("error", reject);
         stream.on("error", reject);
         for (const g of glyphs) {
