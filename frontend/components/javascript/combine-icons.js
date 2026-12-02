@@ -728,6 +728,9 @@
         if (v != null && v > 0) edit(function (L) { L.scale = fitScale(L, clamp(v, 2, 400) / 100 * SIZE); });
       });
       $(document).on('input', '#cmbRot', function () { var v = numOf(this); if (v != null) edit(function (L) { L.rot = (v % 360 + 360) % 360; }); });
+      // a quarter turn at a click (the Rotate ° field and the handle above the icon turn it by any angle)
+      $(document).on('click', '#cmbRotLeft', function () { edit(function (L) { L.rot = ((L.rot - 90) % 360 + 360) % 360; }); });
+      $(document).on('click', '#cmbRotRight', function () { edit(function (L) { L.rot = (L.rot + 90) % 360; }); });
       $(document).on('click', '#cmbFlip', function () { edit(function (L) { L.flip = !L.flip; }); });
       $(document).on('click', '#cmbCentre', function () { edit(function (L) { L.x = L.y = SIZE / 2; }); });
       $(document).on('click', '#cmbReset', function () { edit(function (L) { place(L, sel); }); });
