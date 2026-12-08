@@ -170,6 +170,9 @@
    */
   SF.mergeSpritePair = function (pair) {
     if (!pair || !pair.svgText) { SF.showToast('Sprite to merge is empty'); return null; }
+    // a sprite with an unsafe icon is not merged at all (svg-sanitize.js)
+    var unsafe = typeof SF.checkSvg === 'function' ? SF.checkSvg(pair.svgText) : [];
+    if (unsafe.length) { SF.showSvgRejected([{ name: pair.svgName || 'sprite', problems: unsafe, sprite: true }]); return null; }
     var base = String(pair.svgName || 'sprite').replace(/\.svg$/i, '');
     var token = SF.cleanFileName(base).replace(/_/g, '-') || 'merged';
 

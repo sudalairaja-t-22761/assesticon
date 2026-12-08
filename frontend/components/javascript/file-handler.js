@@ -87,6 +87,20 @@
       var reader = new FileReader();
 
       reader.onload = function (e) {
+        // The SVG sanitizer (svg-sanitize.js) first: an unsafe file is not added at all — not as an icon, not as a
+        // sprite — and the alert says what was found. (It used to come in as an empty icon.)
+        var unsafe = typeof SF.checkSvg === 'function' ? SF.checkSvg(String(e.target.result || '')) : [];
+        if (unsafe.length) {
+          SF.showSvgRejected([{ name: file.name, problems: unsafe, sprite: (String(e.target.result || '').match(/<symbol\b/g) || []).length > 1 }]);
+          pending--;
+          if (pending === 0) {
+            $('#svgDropZone').removeClass('loading');
+            SF.renderIconList();
+            SF.reportDuplicateIcons(rejected);
+            if (typeof options.onComplete === 'function') options.onComplete(addedIcons);
+          }
+          return;
+        }
         // A whole sprite (several <symbol>s) is merged icon-by-icon, not added as one icon.
         if (!options.noSpriteDetect && typeof SF.mergeSpritePair === 'function' &&
             (String(e.target.result || '').match(/<symbol\b/g) || []).length > 1) {
@@ -306,6 +320,13 @@
     var reader = new FileReader();
     reader.onload = function (e) {
       $('#spriteDropZone').removeClass('loading');
+      // an uploaded sprite with an unsafe icon is not loaded at all
+      var unsafe = typeof SF.checkSvg === 'function' ? SF.checkSvg(String(e.target.result || '')) : [];
+      if (unsafe.length) {
+        SF.showSvgRejected([{ name: file.name, problems: unsafe, sprite: true }]);
+        $('#spriteStatus').text('Rejected by the SVG sanitizer — the sprite was not loaded.').attr('class', 'upload-status error');
+        return;
+      }
       if (state.masterLibrary) state.masterLibrary.source = null;
       state.sourceSavedFolder = '';
       state.sourceSavedShared = false; state.sourceSavedSharedWith = [];

@@ -85,6 +85,7 @@ const cliq = require("../lib/cliq");
 const merge = require("../lib/sprite-merge");
 const crypto = require("crypto");
 const activity = require("../lib/activity-log");
+const svgSanitize = require("../lib/svg-sanitize");
 const zlib = require("zlib");
 const { MENUS, MENU_KEYS, loadRoles, syncRoleRows, setRoleMenu, setRoleMenus, createRole, renameRole, deleteRole, getAccess, getRole, requireRole, norm, slug, menuList, isExpired, approverOf, BUILTIN } = require("../lib/roles");
 
@@ -305,9 +306,22 @@ function createWorkflowRouter({ requireSession, repos }) {
         try { await fn(req, res); }
         catch (err) {
             console.error("[workflow]", req.method, req.path, err.message);
-            res.status(err.status || 500).json({ success: false, message: err.message || "Request failed" });
+            // rejected: the icons the SVG sanitizer refused, for the page's alert
+            res.status(err.status || 500).json({ success: false, message: err.message || "Request failed", rejected: err.rejected });
         }
     };
+
+    // The SVG sanitizer on an icon that is requested for verification (or resubmitted): an unsafe icon cannot even
+    // enter the audits. Returns the refusal (an error with .rejected), or null when the icon is safe; a refusal is
+    // kept for the admins' Activity log.
+    async function unsafeIcon(req, name, svg) {
+        const problems = svgSanitize.checkContent(svg);
+        if (!problems.length) return null;
+        const rejected = [{ icon: str(name, 200), problems }];
+        await activity.track(req, "svg_rejected", { ok: false, email: me(req).email, name: me(req).name,
+            icons: [rejected[0].icon], error: "Refused at the verification request — " + svgSanitize.describe(rejected) });
+        return svgSanitize.refusal(rejected);
+    }
 
     // ── the workflow actions (shared by the session routes and the Cliq bot) ───
     // Each takes the acting person as actor = { email, name, role } and throws fail(status, message) when a rule says no.
@@ -331,6 +345,8 @@ function createWorkflowRouter({ requireSession, repos }) {
         if (!TARGET_SPRITES.includes(targetSprite)) throw fail(400, "targetSprite must be crmutil_icons or svg_cssicons");
         const svg = String(b.svg == null ? "" : b.svg);
         if (!svg) throw fail(400, "svg required");
+        const unsafe = await unsafeIcon(req, b.iconName || symbolId, svg);
+        if (unsafe) throw unsafe;
         const packed = packSvg(svg);
         if (!packed) throw fail(400, `This icon's SVG is too large to store in a request (${svg.length} characters, ${SVG_INLINE} after compression is the limit). Simplify the icon first.`);
 
@@ -609,6 +625,12 @@ function createWorkflowRouter({ requireSession, repos }) {
         if (b.type === "library_icon_deleted") { // an admin deleted an unverified icon from the Library
             if (req.role !== "admin") throw fail(403, "Only an admin can delete a Library icon");
             await activity.track(req, "library_icon_deleted", { ok: true, email: me(req).email, name: me(req).name, detail: str(b.detail, 200) });
+            return res.json({ success: true });
+        }
+        if (b.type === "svg_rejected") { // the page's own sanitizer refused an upload before anything was sent
+            const icons = (Array.isArray(b.icons) ? b.icons : []).slice(0, 30).map((x) => str(x, 80));
+            if (!icons.length) throw fail(400, "icons required");
+            await activity.track(req, "svg_rejected", { ok: false, email: me(req).email, name: me(req).name, icons, error: "Refused at the upload — " + str(b.detail, 500) });
             return res.json({ success: true });
         }
         if (b.type !== "npm_login") throw fail(400, "Unknown activity type");
@@ -1373,7 +1395,7 @@ function createWorkflowRouter({ requireSession, repos }) {
                             { requests, statuses, groupId: String(group.ROWID), notifiedDesigners: pool }));
                     } catch (e) {
                         if (!e.status) throw e;
-                        refused.push({ name: str(ic.iconName || ic.symbolId, 200), message: e.message });
+                        refused.push({ name: str(ic.iconName || ic.symbolId, 200), message: e.message, problems: e.rejected ? e.rejected[0].problems : undefined });
                     }
                 }
                 if (list.length) made.push({ group, list }); else await db.remove("request_groups", group.ROWID).catch(() => {});
@@ -1450,6 +1472,8 @@ function createWorkflowRouter({ requireSession, repos }) {
             if (r.status !== "rejected") { no("Only a rejected icon can be resubmitted"); continue; }
             if (requests.some((x) => x !== r && x.symbolId === r.symbolId && x.sprite === r.sprite && OPEN.includes(x.status))) { no("Another open request exists for this icon"); continue; }
             const svg = String(ic.svg == null ? "" : ic.svg), packed = svg ? packSvg(svg) : {};
+            const unsafe = svg ? await unsafeIcon(req, r.iconName, svg) : null;
+            if (unsafe) { refused.push({ id: String(ic.id), name: r.iconName, message: unsafe.message, problems: unsafe.rejected[0].problems }); continue; }
             if (svg && !packed) { no(`The fixed SVG is too large to store in a request (${svg.length} characters)`); continue; }
             const fields = { ...packed, drawing: svg ? str(ic.drawing, 80) : r.drawing || "", status: "pending", round: (Number(r.round) || 0) + 1,
                 designerDecision: "", uiDecision: "", designerBy: "", uiBy: "", notifiedDesigners: designers.map((m) => m.userEmail).join(","), notifiedUI: "" };
@@ -1643,6 +1667,9 @@ function createWorkflowRouter({ requireSession, repos }) {
         } catch (err) {
             if (!err.status) throw err;
             // A rule said no (already decided, not your audit, …): answered as a normal message for the bot to show.
+            if (err.sanitizer) { // the push brought in an unsafe icon: kept for the admins' Activity log
+                await activity.track(req, "svg_rejected", { ok: false, icons: err.rejected.map((r) => r.icon), error: "Refused at the Cliq push — " + svgSanitize.describe(err.rejected) });
+            }
             res.json({ ok: false, message: err.message });
         }
     }));

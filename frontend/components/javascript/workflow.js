@@ -126,7 +126,9 @@
         error: function (xhr) {
           var m = (xhr.responseJSON && xhr.responseJSON.message) || xhr.statusText || 'Request failed';
           if (xhr.status === 404 && !xhr.responseJSON) m = 'API not found on the server — restart or redeploy the backend (it is running old code)';
-          var e = new Error(m); e.status = xhr.status; e.call = method + ' ' + String(path).split('?')[0]; reject(e);
+          var e = new Error(m); e.status = xhr.status; e.call = method + ' ' + String(path).split('?')[0];
+          e.rejected = xhr.responseJSON && xhr.responseJSON.rejected;   // icons the server's SVG sanitizer refused
+          reject(e);
         }
       });
     });
@@ -134,10 +136,24 @@
 
   // A server error says which call failed, so "what did I click" is not needed to find it.
   function fail(e) {
+    if (typeof SF.showSvgRefusal === 'function' && SF.showSvgRefusal(e)) return;   // the SVG sanitizer said no: its own alert
     var msg = e && e.message ? e.message : 'Something went wrong';
     if (e && e.call && (!e.status || e.status >= 500)) { msg += ' (' + e.call + ')'; if (window.console) console.error('[workflow] ' + e.call + ' failed: ' + (e.message || '')); }
     SF.showToast(msg);
   }
+  // Icons of a group answer that the server's SVG sanitizer refused ({ name, message, problems }): shown in its alert.
+  function alertUnsafe(refused) {
+    var list = (refused || []).filter(function (x) { return x && x.problems && x.problems.length; });
+    if (list.length && typeof SF.showSvgRejected === 'function') SF.showSvgRejected(list.map(function (x) { return { name: x.name, problems: x.problems }; }), { logged: true });
+  }
+  // A refused commit (mock / master push): the error, and the sanitizer's alert when that is why.
+  function pushError(xhr) {
+    var d = xhr.responseJSON, e = new Error((d && d.message) || 'Push failed');
+    e.rejected = d && d.rejected;
+    if (typeof SF.showSvgRefusal === 'function') SF.showSvgRefusal(e);
+    return e;
+  }
+
   // Something only the page knows, for the admin Activity Log (never blocks, never shows an error).
   SF.wfTrack = function (type, fields) { api('POST', 'activity/track', $.extend({ type: type }, fields || {})).catch(function () {}); };
 
@@ -458,6 +474,7 @@
     api('POST', 'request-groups', { name: $('#lreqName').val(), note: $('#lreqNote').val(), targetSprite: target, icons: icons }).then(function (res) {
       created = res.created || 0;
       var groups = res.groups || [], refused = res.refused || [];
+      alertUnsafe(refused);
       firstId = groups[0] && groups[0].firstRequest;
       closeRequestDialog();
       SF.showToast(created + ' of ' + total + ' icon' + (total === 1 ? '' : 's') + ' requested' +
@@ -1085,6 +1102,7 @@
         var note = window.prompt('What did you fix? The approvers see this note. (optional)', '');
         if (note === null) return null; // cancelled
         return api('POST', 'request-groups/' + encodeURIComponent(gid) + '/resubmit', { icons: icons, note: note }).then(function (res) {
+          alertUnsafe(res.refused);
           SF.showToast((res.done || []).length + ' icon' + ((res.done || []).length === 1 ? '' : 's') + ' resubmitted to the Visual audit' + refusedText(res.refused) +
             (gone.length ? ' · not in the Library any more: ' + gone.join(', ') : ''));
           wf.pick = {};
@@ -1727,7 +1745,7 @@
             if (!out || out.success === false || out.pushError) reject(new Error((out && (out.pushError || out.message)) || 'Push failed'));
             else resolve(out);
           },
-          error: function (xhr) { reject(new Error((xhr.responseJSON && xhr.responseJSON.message) || 'Push failed')); }
+          error: function (xhr) { reject(pushError(xhr)); }
         });
       });
     }).then(function (out) {
@@ -1809,7 +1827,7 @@
             if (!out || out.success === false || out.pushError) reject(new Error((out && (out.pushError || out.message)) || 'Push failed'));
             else resolve(out);
           },
-          error: function (xhr) { reject(new Error((xhr.responseJSON && xhr.responseJSON.message) || 'Push failed')); }
+          error: function (xhr) { reject(pushError(xhr)); }
         });
       });
     }).then(function (out) {

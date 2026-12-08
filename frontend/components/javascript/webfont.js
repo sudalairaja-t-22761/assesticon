@@ -168,6 +168,13 @@
       var reader = new FileReader();
       reader.onload = function (e) {
         try {
+          // a sprite with an unsafe icon is rejected whole (svg-sanitize.js)
+          var unsafe = typeof SF.checkSvg === 'function' ? SF.checkSvg(String(e.target.result || '')) : [];
+          if (unsafe.length) {
+            SF.showSvgRejected([{ name: file.name, problems: unsafe, sprite: true }]);
+            reject(new Error('Rejected by the SVG sanitizer — the sprite was not added'));
+            return;
+          }
           var parser = new DOMParser();
           var doc = parser.parseFromString(e.target.result, 'image/svg+xml');
           if (doc.querySelector('parsererror')) {
@@ -573,14 +580,18 @@
   function addIcons(list) {
     var have = {};
     wf.icons.forEach(function (ic) { have[nameKey(ic.name)] = true; });
-    var twice = 0;
+    var twice = 0, unsafe = [];
     (list || []).forEach(function (ic) {
       if (!ic || !ic.svgText) return;
+      // every icon on its way into a web font goes through the SVG sanitizer (svg-sanitize.js)
+      var bad = typeof SF.checkSvg === 'function' ? SF.checkSvgContent(ic.svgText) : [];
+      if (bad.length) { unsafe.push({ name: ic.name, problems: bad }); return; }
       if (have[nameKey(ic.name)]) { twice++; return; }
       have[nameKey(ic.name)] = true;
       wf.icons.push({ name: ic.name, svgText: ic.svgText });
     });
     if (twice) showToast(plural(twice, 'icon') + ' with a name already in the list ' + (twice === 1 ? 'was' : 'were') + ' not added again', 3200);
+    if (unsafe.length) SF.showSvgRejected(unsafe);
     $('#wfResultSection').hide();
     showError('');
     refresh();
@@ -748,6 +759,8 @@
             throw new Error(res.status === 413 ? 'This is too much for one request. Add the icons in smaller groups.'
               : 'The server could not finish this request (status ' + res.status + '). Try again, or add the icons in smaller groups.');
           }
+          // icons the server's SVG sanitizer refused: its alert (the server logged them already)
+          if (data.rejected && data.rejected.length) SF.showSvgRefusal({ rejected: data.rejected });
           if (!res.ok) throw new Error(data.error || ('Server error ' + res.status));
           return data;
         });

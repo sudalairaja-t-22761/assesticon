@@ -520,6 +520,8 @@
 
   function parseIconFromSvg(svgText, preferredName) {
     var parseName = (SF.cleanFileName(preferredName) || 'icon') + '.svg';
+    var unsafe = typeof SF.checkSvg === 'function' ? SF.checkSvgContent(svgText || '') : [];
+    if (unsafe.length) { SF.showSvgRejected([{ name: preferredName || 'icon', problems: unsafe }]); return null; }   // svg-sanitize.js
     var parsed = SF.parseSVGFile(svgText || '', parseName);
     if (!parsed) return null;
 

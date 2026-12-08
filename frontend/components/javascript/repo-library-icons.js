@@ -572,9 +572,16 @@
    *          file-style name ("bell.svg"); from is the file an icon was separated from; notes says what was done with
    *          each separated file; sheets lists the files separated as a sheet (the guess a person may undo).
    */
+  // Every file goes through the SVG sanitizer first (svg-sanitize.js). An unsafe icon file is left out and listed
+  // in `rejected`; a sprite (or a sheet of icons) with one unsafe icon is left out WHOLE.
   function _separate(files, keepWhole) {
-    var items = [], notes = [], sheets = [];
+    var items = [], notes = [], sheets = [], rejected = [];
     (files || []).forEach(function (f) {
+      var bad = typeof SF.checkSvg === 'function' ? SF.checkSvg(f.text) : [];
+      if (bad.length) {
+        rejected.push({ name: f.name, problems: bad, sprite: /<symbol\b/i.test(f.text) });
+        return;
+      }
       if (!/<symbol\b/i.test(f.text)) {
         var parts = keepWhole && keepWhole[f.name] ? null : _explodeSheet(f.name, f.text);
         if (!parts) { items.push({ name: f.name, text: f.text }); return; }
@@ -590,7 +597,7 @@
       icons.forEach(function (ic) { items.push({ name: String(ic.name || ic.symbolId) + '.svg', text: ic.svgContent, from: f.name }); });
       notes.push(f.name + ': sprite separated into ' + icons.length + ' icon' + (icons.length === 1 ? '' : 's'));
     });
-    return { items: items, notes: notes, sheets: sheets };
+    return { items: items, notes: notes, sheets: sheets, rejected: rejected };
   }
 
   /** Commit a new sprite text to the icon repo. */
@@ -608,7 +615,10 @@
         success: resolve,
         error: function (xhr, status) {
           var d = xhr.responseJSON;
-          reject(new Error((d && d.message) || (status === 'timeout' ? 'The repository did not answer in time' : 'Commit failed')));
+          var e = new Error((d && d.message) || (status === 'timeout' ? 'The repository did not answer in time' : 'Commit failed'));
+          e.status = xhr.status;
+          e.rejected = d && d.rejected;   // icons the server's SVG sanitizer refused
+          reject(e);
         }
       });
     });
@@ -620,7 +630,8 @@
     if (!file) { SF.showToast('No icon repository sprite configured'); return Promise.resolve(); }
     return _readFiles(fileList).then(function (files) {
       var sep = _separate(files); // a sprite file adds each of its icons separately
-      if (!sep.items.length) { SF.showToast(sep.notes[0] || 'Choose one or more .svg files'); return; }
+      if (sep.rejected.length) SF.showSvgRejected(sep.rejected);
+      if (!sep.items.length) { if (!sep.rejected.length) SF.showToast(sep.notes[0] || 'Choose one or more .svg files'); return; }
       if (sep.notes.length) SF.showToast(sep.notes.join(' · '));
       return _appendItems(sep.items);
     });
@@ -634,10 +645,24 @@
     return job;
   }
 
-  /** @returns {Promise<{ok:boolean, added:string[], skipped:Array, error?:string}>} */
+  /**
+   * Every way into the Library ends here (upload, Add icon, Figma, Combine, Animate, Studio, the Generate step), so
+   * this is where an icon meets the SVG sanitizer: an unsafe one is taken out and reported, the others go on.
+   * @returns {Promise<{ok:boolean, added:string[], skipped:Array, rejected:Array, error?:string}>}
+   */
   function _appendNow(items, quiet) {
     var file = _spriteFiles()[0];
-    var result = { ok: false, added: [], skipped: [] };
+    var result = { ok: false, added: [], skipped: [], rejected: [] };
+    items = (items || []).filter(function (it) {
+      var bad = it && typeof SF.checkSvg === 'function' ? SF.checkSvgContent(it.text) : [];
+      if (bad.length) result.rejected.push({ name: String(it.name || 'icon').replace(/\.svg$/i, ''), problems: bad });
+      return !bad.length;
+    });
+    if (result.rejected.length) SF.showSvgRejected(result.rejected);
+    if (!items.length && result.rejected.length) {
+      result.error = 'The SVG sanitizer rejected ' + (result.rejected.length === 1 ? 'this icon' : 'these icons');
+      return Promise.resolve(result);
+    }
     return Promise.resolve().then(function () {
       if (!quiet) SF.showToast('Reading ' + file.name + ' from ' + (_cfg().repoName || 'repository') + '…');
       return _getListing(true).then(function () { return _fetchText(file.name); }).then(function (res) {
@@ -659,6 +684,7 @@
     }).then(function () { return result; }, function (err) {
       result.error = (err && err.message) || 'unknown error';
       if (!quiet && err && err.status === 401 && typeof SF.handleHostedUnauthorized === 'function') return SF.handleHostedUnauthorized('Session expired. Sign in with Zoho and try again.');
+      if (SF.showSvgRefusal(err)) { result.rejected = result.rejected.concat(err.rejected); return result; }   // the server's sanitizer said no
       SF.showToast((quiet ? 'Library auto-add failed: ' : 'Add icon failed: ') + result.error);
       return result;
     });
@@ -774,6 +800,12 @@
     var file = _spriteFiles()[0];
     var result = { ok: false };
     if (!file) { result.error = 'No icon repository sprite configured'; SF.showToast(result.error); return Promise.resolve(result); }
+    var bad = item && typeof SF.checkSvg === 'function' ? SF.checkSvgContent(item.text) : [];
+    if (bad.length) {   // the new drawing is unsafe: the icon in the Library stays as it is
+      SF.showSvgRejected([{ name: item.newName || iconName, problems: bad }]);
+      result.error = 'The SVG sanitizer rejected the new drawing';
+      return Promise.resolve(result);
+    }
     SF.showToast('Reading ' + file.name + ' from ' + (_cfg().repoName || 'repository') + '…');
     return _getListing(true).then(function () { return _fetchText(file.name); }).then(function (res) {
       var r = SF.replaceIconInSpriteText(res.text, symbolId, item);
@@ -786,6 +818,7 @@
     }).catch(function (err) {
       result.error = (err && err.message) || 'unknown error';
       if (err && err.status === 401 && typeof SF.handleHostedUnauthorized === 'function') return SF.handleHostedUnauthorized('Session expired. Sign in with Zoho and try again.');
+      if (SF.showSvgRefusal(err)) return result;
       SF.showToast('Replace failed: ' + result.error);
       return result;
     });
@@ -1025,6 +1058,11 @@
         _up.push({ file: it.name, text: it.text, name: SF.cleanFileName(it.name), from: it.from || '' });
       });
       if (sep.notes.length) $('#libUploadStatus').text(sep.notes.join(' · ')).attr('class', 'upload-status' + (sep.items.length ? '' : ' error'));
+      if (sep.rejected.length) {   // unsafe files never reach the list (nor its preview): the alert says why
+        SF.showSvgRejected(sep.rejected);
+        $('#libUploadStatus').text('Rejected by the SVG sanitizer, not added: ' + sep.rejected.map(function (r) { return r.name; }).join(', '))
+          .attr('class', 'upload-status error');
+      }
       sep.sheets.forEach(function (sh) { if (!_upSheets.some(function (x) { return x.name === sh.name; })) _upSheets.push(sh); });
       _upRender();
     });

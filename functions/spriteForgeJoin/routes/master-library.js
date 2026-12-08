@@ -35,6 +35,8 @@ const { execFile } = require("child_process");
 const repoConfig = require("../lib/repo-config");
 const { createRepoClient } = require("../lib/repo-client");
 const npmRelease = require("../lib/npm-release");
+const svgSanitize = require("../lib/svg-sanitize");
+const activity = require("../lib/activity-log");
 
 /**
  * @param {object} deps
@@ -346,6 +348,22 @@ function createMasterLibraryRouter(deps) {
             prepared.push({ meta, buf: Buffer.from(f.content, "utf8") });
         }
 
+        // The SVG sanitizer: this is the one place every sprite passes on its way into a repository (Library add and
+        // replace, mock push, master push, the Cliq bot's push). A commit that brings in an unsafe icon — a script,
+        // an event attribute, embedded content, something loaded from outside the file — is refused, and the answer
+        // names the icon. Only what THIS commit adds counts: a problem the live file has already does not stop it.
+        for (const f of files) {
+            const name = path.posix.basename(String(f.name || ""));
+            if (!/\.svg$/i.test(name)) continue;
+            let current = null;
+            try { current = await readText(name); } catch (e) { console.warn(`[${tag}] sanitizer: could not read the live ${name} (${e.message}); checking the whole file`); }
+            const rejected = svgSanitize.newProblems(current, f.content);
+            if (rejected.length) {
+                console.warn(`[${tag}] sanitizer refused ${name}: ${svgSanitize.describe(rejected)}`);
+                throw svgSanitize.refusal(rejected, name);
+            }
+        }
+
         const message = customMessage || `Update ${prepared.map((p) => p.meta.name).join(", ")} via SpriteForge (${user.name || user.email})`;
         const writeOpts = { message, authorName: user.name || cfg.authorName, authorEmail: user.email || cfg.authorEmail };
         let release = null;
@@ -436,7 +454,12 @@ function createMasterLibraryRouter(deps) {
             res.json(await saveFiles(userOf(req), (req.body || {}).files, (req.body || {}).message));
         } catch (err) {
             console.error("[" + tag + "] save:", err.message);
-            res.status(err.status || 502).json({ success: false, message: err.message, pushError: err.message });
+            if (err.sanitizer) { // kept for the admins' Activity log: who tried to bring in what
+                const u = userOf(req) || {};
+                await activity.track(req, "svg_rejected", { ok: false, email: u.email, name: u.name, branch: cfg.branch,
+                    icons: err.rejected.map((r) => r.icon), error: "Refused at the commit — " + svgSanitize.describe(err.rejected) });
+            }
+            res.status(err.status || 502).json({ success: false, message: err.message, pushError: err.message, rejected: err.rejected });
         }
     });
 

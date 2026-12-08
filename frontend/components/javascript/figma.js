@@ -764,6 +764,8 @@
 
       var finalName = cleanName || 'icon';
 
+      var unsafe = typeof SF.checkSvg === 'function' ? SF.checkSvgContent(item.svgText) : [];
+      if (unsafe.length) { SF.showSvgRejected([{ name: finalName, problems: unsafe }]); return; }   // svg-sanitize.js
       var icon = SF.parseSVGFile(item.svgText, finalName + '.svg');
       if (icon) {
         var conflict = SF.iconNameConflict(icon.name);

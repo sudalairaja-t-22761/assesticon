@@ -7,6 +7,7 @@
  *   SF.confirmDialog({ title, message, yesText, noText, danger }) → Promise<boolean>
  *
  * Yes / No buttons, Enter = Yes, Esc or clicking outside = No. The markup is created on first use.
+ * With { alert: true } it is a message with one OK button (used when the SVG sanitizer rejects an upload).
  */
 (function (SF, $) {
   'use strict';
@@ -67,7 +68,8 @@
     $('#sfConfirmTitle').text(opts.title || 'Are you sure?');
     $('#sfConfirmIcon').html(opts.icon || (opts.danger ? ICON_TRASH : ICON_ASK));
     if (opts.html) $('#sfConfirmMsg').html(opts.html); else $('#sfConfirmMsg').text(opts.message || '');
-    $('#sfConfirmNo').text(opts.noText || 'No');
+    $('#sfConfirmNo').text(opts.noText || 'No').toggleClass('hidden', !!opts.alert);
+    $m.toggleClass('sf-confirm--alert', !!opts.alert);
     $('#sfConfirmYes').text(opts.yesText || 'Yes').toggleClass('sf-confirm-danger', !!opts.danger);
     $m.toggleClass('sf-confirm--danger', !!opts.danger).removeClass('hidden');
 
@@ -81,7 +83,7 @@
           close(document.activeElement && document.activeElement.id === 'sfConfirmNo' ? false : true);
         }
       });
-      setTimeout(function () { $('#sfConfirmNo').trigger('focus'); }, 30);
+      setTimeout(function () { $(opts.alert ? '#sfConfirmYes' : '#sfConfirmNo').trigger('focus'); }, 30);
     });
   };
 

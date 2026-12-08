@@ -896,6 +896,11 @@ app.post("/api/save-sprite", async (req, res) => {
         if (!spriteName || !svgContent) {
             return res.status(400).json({ success: false, message: "Missing spriteName or svgContent" });
         }
+        const unsafeSprite = svgSanitize.checkSprite(String(svgContent));
+        if (unsafeSprite.length) {
+            await svgRefused(req, unsafeSprite, "saving a sprite");
+            return res.status(400).json({ success: false, message: svgSanitize.refusal(unsafeSprite, "this sprite").message, rejected: unsafeSprite });
+        }
 
         const safeName = String(spriteName).replace(/[^a-zA-Z0-9-_]/g, "_").slice(0, 64);
         const now      = new Date();
@@ -1160,6 +1165,11 @@ app.post("/save-sprite", async (req, res) => {
                 success: false,
                 message: "Missing spriteName or svgContent"
             });
+        }
+        const unsafeSprite = svgSanitize.checkSprite(String(svgContent));
+        if (unsafeSprite.length) {
+            await svgRefused(req, unsafeSprite, "saving a sprite");
+            return res.status(400).json({ success: false, message: svgSanitize.refusal(unsafeSprite, "this sprite").message, rejected: unsafeSprite });
         }
 
         const saveMode = mode || "replace"; // "replace" or "new"
@@ -1617,6 +1627,15 @@ function wfUploadFiles(req, res, next) {
 const wfLib = require("./lib/webfont-store");
 // Strokes become outlines in a font, with the stroke width chosen for the font or for one icon (lib/font-stroke.js)
 const wfStroke = require("./lib/font-stroke");
+// The SVG sanitizer (lib/svg-sanitize.js): every route that STORES an uploaded SVG asks it first. An unsafe icon is
+// refused with status 400 and `rejected: [{ icon, problems }]`, and the refusal is kept for the Activity log.
+const svgSanitize = require("./lib/svg-sanitize");
+async function svgRefused(req, rejected, where) {
+    const cur = getSession(req), u = (cur && cur.session && cur.session.user) || {};
+    console.warn(`[sanitizer] ${where}: ${svgSanitize.describe(rejected)}`);
+    await require("./lib/activity-log").track(req, "svg_rejected", { ok: false, email: u.email, name: u.name,
+        icons: rejected.map((r) => r.icon), error: `Refused at ${where} — ${svgSanitize.describe(rejected)}` });
+}
 
 // Where the saved fonts live: Stratus on the deployed tool, a folder on disk in local development.
 function wfIo(req) {
@@ -1885,8 +1904,11 @@ app.post("/generate", wfUploadFiles, async (req, res) => {
         existing.forEach(i => { const k = wfLib.drawKey(i.svg); if (k && !drawn.has(k)) drawn.set(k, i.name); });
         const seen = new Set();
         const skipped = [];
+        const rejected = [];   // refused by the SVG sanitizer: [{ icon, problems }]
         let fresh = [];
         for (const ic of incoming) {
+            const unsafe = svgSanitize.checkSvg(ic.svg);
+            if (unsafe.length) { rejected.push({ icon: ic.name, problems: unsafe }); continue; }
             if (inFont.has(wfNameKey(ic.name))) { skipped.push({ name: ic.name, reason: "already in font" }); continue; }
             if (seen.has(wfNameKey(ic.name))) { skipped.push({ name: ic.name, reason: "same name twice in this upload" }); continue; }
             // the same drawing under another name is a duplicate too
@@ -1902,11 +1924,13 @@ app.post("/generate", wfUploadFiles, async (req, res) => {
             failed.push({ name: ic.name, reason: "nothing to draw (no filled shape and no stroke)" });
             return false;
         });
+        if (rejected.length) await svgRefused(req, rejected, "the web font upload");
         if (!fresh.length && !(entry && strokeChanged)) {
             return res.status(400).json({
-                error: failed.length ? "None of the new icons can be put in a font: they draw nothing"
+                error: rejected.length ? svgSanitize.refusal(rejected).message
+                    : failed.length ? "None of the new icons can be put in a font: they draw nothing"
                     : entry ? "Every icon is already in this web font — there is nothing new to add" : "No valid icons found",
-                skipped, failed
+                skipped, failed, rejected
             });
         }
         if (existing.length + fresh.length > wfLib.MAX_ICONS) {
@@ -2002,7 +2026,7 @@ app.post("/generate", wfUploadFiles, async (req, res) => {
 
         res.json({
             fontName, icons: glyphs.map(g => g.name), glyphs, css, previewHtml, sprite,
-            added: fresh.map(ic => ic.name), skipped, failed, still,
+            added: fresh.map(ic => ic.name), skipped, failed, still, rejected,
             stroke: fontStroke, iconStroke: all.reduce((m, ic) => { if (ic.sw != null) m[ic.name] = ic.sw; return m; }, {}),
             saved: wfPublic(saved, viewer),
             fonts: { woff2: wfB64(bufs.woff2), woff: wfB64(bufs.woff), ttf: wfB64(bufs.ttf), eot: wfB64(bufs.eot), svg: wfB64(bufs.svg) }
@@ -2249,6 +2273,12 @@ app.post("/api/library/upload", async (req, res) => {
         const { iconName, svgContent } = req.body || {};
         if (!iconName || !svgContent) {
             return res.status(400).json({ success: false, message: "Missing iconName or svgContent" });
+        }
+        const unsafeIcon = svgSanitize.checkContent(String(svgContent));
+        if (unsafeIcon.length) {
+            const rejected = [{ icon: String(iconName).slice(0, 128), problems: unsafeIcon }];
+            await svgRefused(req, rejected, "the library upload");
+            return res.status(400).json({ success: false, message: svgSanitize.refusal(rejected).message, rejected });
         }
 
         const safeName = String(iconName).replace(/[^a-zA-Z0-9-_]/g, "_").slice(0, 128);
