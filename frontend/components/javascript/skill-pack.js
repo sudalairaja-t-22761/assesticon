@@ -1,8 +1,9 @@
 /**
  * SpriteForge - Skill package
  * Every signed-in user: the "Get Skill" button in the top bar opens a dialog with the skill zip (Download), the
- * install prompt (Copy) and the commands to run after the download (Copy, one by one).
- * Admins: the "Skill package" sidebar page uploads / replaces the zip and edits the two texts.
+ * install prompt (Copy) and the commands to run after the download (Copy, one by one). The same zip is installed
+ * for Claude Code or for GitHub Copilot: the tabs Claude / Copilot / Both switch the prompt and the commands.
+ * Admins: the "Skill package" sidebar page uploads / replaces the zip and edits the texts of each tool.
  * API: /api/skill-pack (functions/spriteForgeJoin/routes/skill-pack.js).
  */
 (function (SF, $) {
@@ -12,6 +13,28 @@
   var MAX_ZIP = 5 * 1024 * 1024;
   var pack = null;      // last GET /api/skill-pack
   var picked = null;    // admin: { name, size, data (data URL) } waiting to be uploaded
+
+  // The tools the skill can be installed for. `both` is built by the server from the other two.
+  var TOOLS = [
+    { key: 'claude', label: 'Claude', paste: 'paste this prompt into Claude Code' },
+    { key: 'copilot', label: 'Copilot', paste: 'paste this prompt into Copilot Chat (Agent mode)' },
+    { key: 'both', label: 'Both', paste: 'paste this prompt into Claude Code or Copilot Chat' }
+  ];
+  var TAB_KEY = 'sf_skill_tool';
+  var tab = 'claude';        // the dialog's tab
+  var adminTool = 'claude';  // the tool whose texts the admin page shows (claude | copilot)
+  try { var saved = localStorage.getItem(TAB_KEY); if (saved === 'copilot' || saved === 'both') tab = saved; } catch (e) {}
+  // The texts of one tool. A server that does not send `tools` yet has only the Claude texts.
+  function textsOf(key) {
+    var p = pack || {}, t = p.tools && p.tools[key];
+    return t || { prompt: p.prompt || '', commands: p.commands || [], customPrompt: !!p.customPrompt, customCommands: !!p.customCommands };
+  }
+  function tabsHtml(list, active, attr, label) {
+    return '<div class="sk-tabs" role="tablist" aria-label="' + label + '">' + list.map(function (t) {
+      var on = t.key === active;
+      return '<button type="button" role="tab" class="sk-tab' + (on ? ' is-active' : '') + '" aria-selected="' + on + '" ' + attr + '="' + t.key + '">' + esc(t.label) + '</button>';
+    }).join('') + '</div>';
+  }
 
   function base() { return String(window.SF_CATALYST_API_BASE || '/server/spriteForgeJoin/').replace(/\/+$/, '') + '/api/'; }
   function headers() { return typeof SF.masterLibraryAuthHeaders === 'function' ? SF.masterLibraryAuthHeaders() : {}; }
@@ -72,16 +95,18 @@
   }
   function renderModal() {
     var p = pack || {};
+    var tool = TOOLS.filter(function (t) { return t.key === tab; })[0] || TOOLS[0], tx = textsOf(tool.key);
     $('#skillModalBody').html(
+      '<div class="sk-tabrow"><span class="sk-muted">Set up for</span>' + tabsHtml(TOOLS, tool.key, 'data-skill-tab', 'Tool to set up') + '</div>' +
       '<section class="sk-step"><h4><span class="sk-num">1</span>Download the skill</h4>' +
         '<div class="sk-row">' + details(p) +
           '<button type="button" class="btn btn-primary" id="skillDownload"' + (p.available ? '' : ' disabled') + '>' + svg(DOWN_ICON, 14) + ' Download zip</button></div>' +
         '<div class="sk-msg is-bad hidden" id="skillDlMsg" role="status"></div></section>' +
-      '<section class="sk-step"><h4><span class="sk-num">2</span>Install it — paste this prompt into Claude Code' +
+      '<section class="sk-step"><h4><span class="sk-num">2</span>Install it — ' + esc(tool.paste) +
           '<button type="button" class="btn btn-ghost btn-sm sk-copy" id="skillCopyPrompt">' + svg(COPY_ICON, 14) + ' Copy prompt</button></h4>' +
-        '<pre class="sk-prompt" id="skillPromptText" tabindex="0">' + esc(p.prompt || '') + '</pre></section>' +
+        '<pre class="sk-prompt" id="skillPromptText" tabindex="0">' + esc(tx.prompt || '') + '</pre></section>' +
       '<section class="sk-step"><h4><span class="sk-num">3</span>After download — run in your CRM project</h4>' +
-        '<div class="sk-cmds">' + (p.commands || []).map(function (c, i) {
+        '<div class="sk-cmds">' + (tx.commands || []).map(function (c, i) {
           return '<div class="sk-cmd"><code>' + esc(c) + '</code>' +
             '<button type="button" class="btn btn-ghost btn-sm sk-copy" data-skill-cmd="' + i + '" aria-label="Copy command ' + (i + 1) + '">' + svg(COPY_ICON, 14) + '</button></div>';
         }).join('') + '</div></section>');
@@ -142,6 +167,8 @@
       '<div class="panel">' +
         '<div class="panel-header"><h3 class="panel-title">Install texts</h3><span class="sk-muted">Shown in the Get Skill dialog</span></div>' +
         '<div class="panel-body sk-form">' +
+          '<div class="sk-tabrow"><span class="sk-muted">Texts for</span><span id="skToolTabs"></span></div>' +
+          '<div class="sk-muted">The Both tab of the dialog is built from the Claude and the Copilot texts.</div>' +
           '<label class="sk-label" for="skPrompt">Install prompt <span class="sk-muted" id="skPromptState"></span></label>' +
           '<textarea class="sk-text" id="skPrompt" rows="11" maxlength="4000" spellcheck="false"></textarea>' +
           '<label class="sk-label" for="skCommands">After-download commands <span class="sk-muted" id="skCommandsState"></span></label>' +
@@ -161,10 +188,12 @@
     $('#skAdminDetails').html(details(p));
     $('#skDownloadAdmin').prop('disabled', !p.available);
     $('#skVersion').val(p.version || '');
-    $('#skPrompt').val(p.prompt || '');
-    $('#skCommands').val((p.commands || []).join('\n'));
-    $('#skPromptState').text(p.customPrompt ? '(edited)' : '(default)');
-    $('#skCommandsState').text(p.customCommands ? '(edited — one per line)' : '(default — one per line)');
+    var tx = textsOf(adminTool);
+    $('#skToolTabs').html(tabsHtml(TOOLS.slice(0, 2), adminTool, 'data-skill-admin-tool', 'Tool whose texts are edited'));
+    $('#skPrompt').val(tx.prompt || '');
+    $('#skCommands').val((tx.commands || []).join('\n'));
+    $('#skPromptState').text(tx.customPrompt ? '(edited)' : '(default)');
+    $('#skCommandsState').text(tx.customCommands ? '(edited — one per line)' : '(default — one per line)');
   }
   function loadAdmin() {
     $('#skAdminDetails').html('<div class="sk-muted">Loading…</div>');
@@ -212,12 +241,12 @@
     var $btn = $(reset ? '#skReset' : '#skSaveText').prop('disabled', true);
     msg('#skTextMsg', '');
     // Text left equal to the built-in default is not stored, so later improvements to the default still reach users.
-    var prompt = $('#skPrompt').val().trim(), commands = $('#skCommands').val().trim();
-    var body = reset ? { prompt: '', commands: '' } : {
-      prompt: pack && !pack.customPrompt && prompt === pack.prompt ? '' : prompt,
-      commands: pack && !pack.customCommands && commands === pack.commands.join('\n') ? '' : commands
-    };
-    api('PUT', body).then(function (r) { pack = r; renderAdmin(); msg('#skTextMsg', reset ? 'The default texts are in use again.' : 'Texts saved.', 'ok'); })
+    var prompt = $('#skPrompt').val().trim(), commands = $('#skCommands').val().trim(), tx = textsOf(adminTool);
+    var copilot = adminTool === 'copilot', name = copilot ? 'Copilot' : 'Claude';
+    var p = reset ? '' : (!tx.customPrompt && prompt === tx.prompt ? '' : prompt);
+    var c = reset ? '' : (!tx.customCommands && commands === (tx.commands || []).join('\n') ? '' : commands);
+    var body = copilot ? { copilotPrompt: p, copilotCommands: c } : { prompt: p, commands: c };
+    api('PUT', body).then(function (r) { pack = r; renderAdmin(); msg('#skTextMsg', reset ? 'The default ' + name + ' texts are in use again.' : name + ' texts saved.', 'ok'); })
       .catch(function (err) { msg('#skTextMsg', err.message, 'bad'); })
       .then(function () { $btn.prop('disabled', false); });
   }
@@ -257,10 +286,22 @@
       $(document).on('click', '#skillGetBtn', openModal);
       $(document).on('click', '[data-skill-close]', closeModal);
       $(document).on('click', '#skillDownload', function () { download($(this), $('#skillDlMsg')); });
-      $(document).on('click', '#skillCopyPrompt', function () { SF.copyToClipboard((pack && pack.prompt) || '', $(this)); });
+      $(document).on('click', '#skillCopyPrompt', function () { SF.copyToClipboard(textsOf(tab).prompt || '', $(this)); });
       $(document).on('click', '[data-skill-cmd]', function () {
-        var c = pack && pack.commands[+$(this).attr('data-skill-cmd')];
+        var c = (textsOf(tab).commands || [])[+$(this).attr('data-skill-cmd')];
         if (c) SF.copyToClipboard(c, $(this));
+      });
+      // Claude / Copilot / Both: the prompt and the commands of that tool (remembered for the next time)
+      $(document).on('click', '[data-skill-tab]', function () {
+        tab = $(this).attr('data-skill-tab');
+        try { localStorage.setItem(TAB_KEY, tab); } catch (e) {}
+        renderModal();
+        $('[data-skill-tab="' + tab + '"]').trigger('focus');
+      });
+      $(document).on('click', '[data-skill-admin-tool]', function () {
+        adminTool = $(this).attr('data-skill-admin-tool') === 'copilot' ? 'copilot' : 'claude';
+        msg('#skTextMsg', '');
+        renderAdmin();
       });
 
       $(document).on('click', '#skPick', function () { $('#skFile').trigger('click'); });
