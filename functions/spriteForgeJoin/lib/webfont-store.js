@@ -110,6 +110,8 @@ const findById = (idx, id) => idx.entries.find(e => String(e.id) === String(id))
  * Returns { svg, ttf, eot, woff, woff2 } buffers and `empty`: the names whose glyph came out with no outline
  * (a drawing made only of strokes cannot be put in a font).
  */
+const FONT_UNITS = 1024, FONT_DESCENT = 64;
+
 async function buildFont({ fontName, glyphs, dir }) {
     const SVGIcons2SVGFontStream = require("svgicons2svgfont");
     const utils = require("svgtofont/lib/utils");
@@ -119,7 +121,11 @@ async function buildFont({ fontName, glyphs, dir }) {
     await new Promise((resolve, reject) => {
         // No centring by the builder: every glyph comes on its own 1000 × 1000 frame with the drawing already placed
         // in it, and the colour layers of one icon must stay where they are to lie over each other.
-        const stream = new SVGIcons2SVGFontStream({ fontName, fontHeight: 1000, normalize: true, fixedWidth: true, centerHorizontally: false, log() {} });
+        // Metrics of the icon fonts already in the products (IcoMoon: 1024 units, baseline 64 up from the bottom of
+        // the box). Where a page declares another font under the same family name, the browser takes the line's
+        // baseline from that one: with a baseline of our own (at the very bottom) every icon sat 6.25% too high
+        // there and lost its top.
+        const stream = new SVGIcons2SVGFontStream({ fontName, fontHeight: FONT_UNITS, descent: FONT_DESCENT, normalize: true, fixedWidth: true, centerHorizontally: false, log() {} });
         stream.pipe(fs.createWriteStream(svgPath)).on("finish", resolve).on("error", reject);
         stream.on("error", reject);
         for (const g of glyphs) {
