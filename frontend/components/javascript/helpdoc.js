@@ -316,7 +316,7 @@
       var previewDefs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
       var previewStyle = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
 
-      var previewSvg = '<svgviewBox="' +
+      var previewSvg = '<svg viewBox="' +
         icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
         '" width="' + size + '" height="' + size + '"' + previewAttrs + '>' +
         previewDefs + previewStyle + previewContent + '</svg>';
@@ -390,7 +390,7 @@
       var previewAttrs = SF.buildPreviewAttrs(icon);
       var previewDefs = icon.defsContent ? '<defs>' + icon.defsContent + '</defs>' : '';
       var previewStyle = (icon.styleContent || icon.previewStyle) ? '<style>' + (icon.styleContent || icon.previewStyle) + '</style>' : '';
-      var previewSvg = '<svgviewBox="' +
+      var previewSvg = '<svg viewBox="' +
         icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
         '" width="48" height="48"' + previewAttrs + '>' + previewDefs + previewStyle + icon.svgContent + '</svg>';
 

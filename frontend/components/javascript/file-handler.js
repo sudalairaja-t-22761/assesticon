@@ -220,10 +220,30 @@
 
     var icons = SF.parseExistingSprite(svgText || '');
     if (!icons.length) {
+      // Not a sprite of named icons (<symbol id> / <g id>). A page of icons drawn next to each other, or one plain
+      // icon, is still usable: it is added to the list below as new icons, each one on its own.
+      var sheet = typeof SF.explodeIconSheet === 'function' ? SF.explodeIconSheet(fileName || 'icon.svg', String(svgText || '')) : null;
+      var count = sheet && sheet.length > 1 ? sheet.length : (/<(path|rect|circle|ellipse|line|polyline|polygon)\b/i.test(String(svgText || '')) ? 1 : 0);
+      if (!count) {
+        $('#spriteStatus')
+          .text('No icons found in sprite. Check the file format.')
+          .attr('class', 'upload-status error');
+        return 0;
+      }
+      state.sourceSpriteName = '';
+      var asFile;
+      try { asFile = new File([String(svgText)], String(fileName || 'icon.svg'), { type: 'image/svg+xml' }); } catch (e) { asFile = null; }
+      if (!asFile) {
+        $('#spriteStatus').text('No icons found in sprite. Check the file format.').attr('class', 'upload-status error');
+        return 0;
+      }
+      SF.handleSVGFiles([asFile]);
       $('#spriteStatus')
-        .text('No icons found in sprite. Check the file format.')
-        .attr('class', 'upload-status error');
-      return 0;
+        .text(count > 1
+          ? 'This file has no named icons. Its ' + count + ' drawings were separated and added below as new icons.'
+          : 'This file is one icon, not a sprite. It was added below as a new icon.')
+        .attr('class', 'upload-status success');
+      return count;
     }
 
     var pendingNew = state.icons.filter(function (i) { return !i.isExisting; });

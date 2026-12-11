@@ -821,24 +821,26 @@
   }
 
   /**
-   * Compare two pixel arrays using normalised mean-absolute-error.
-   * Returns a similarity score 0..1 (1 = identical).
+   * Compare two pixel arrays. Returns a similarity score 0..1 (1 = identical).
+   * The difference is measured against the drawn area only (the pixels where either icon has ink), not the
+   * whole canvas: thin dark line icons leave most of the canvas empty, and measured against the whole canvas
+   * any two of them looked "identical".
    */
   function compareFingerprints(a, b) {
     if (!a || !b || a.length !== b.length) return 0;
-    var totalDiff = 0;
+    var diff = 0, ink = 0;
     var len = a.length;
     for (var i = 0; i < len; i += 4) {
-      // Compare alpha-weighted grayscale to be color-mode-neutral
       var aA = a[i + 3] / 255;
       var bA = b[i + 3] / 255;
-      var aG = (a[i] * 0.299 + a[i + 1] * 0.587 + a[i + 2] * 0.114) * aA;
-      var bG = (b[i] * 0.299 + b[i + 1] * 0.587 + b[i + 2] * 0.114) * bA;
-      totalDiff += Math.abs(aG - bG);
+      // alpha-weighted grayscale, to be color-mode-neutral
+      var aG = (a[i] * 0.299 + a[i + 1] * 0.587 + a[i + 2] * 0.114) / 255 * aA;
+      var bG = (b[i] * 0.299 + b[i + 1] * 0.587 + b[i + 2] * 0.114) / 255 * bA;
+      diff += Math.max(Math.abs(aA - bA), Math.abs(aG - bG));
+      ink += Math.max(aA, bA);
     }
-    var pixelCount = len / 4;
-    var meanDiff = totalDiff / pixelCount / 255;
-    return 1 - meanDiff;
+    if (!ink) return 0; // nothing drawn in either: not a match
+    return 1 - Math.min(1, diff / ink);
   }
 
   /**

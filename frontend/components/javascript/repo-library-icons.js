@@ -500,41 +500,62 @@
     try {
       var graphics = function (el) { return Array.prototype.filter.call(el.children, function (c) { return GRAPHIC[_tagOf(c)]; }); };
       // One group around everything is only a wrapper: look inside it (it is kept around every icon).
+      var vb = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+      var cw = vb.length === 4 && vb[2] > 0 ? vb[2] : parseFloat(root.getAttribute('width')) || 0;
+      var ch = vb.length === 4 && vb[3] > 0 ? vb[3] : parseFloat(root.getAttribute('height')) || 0;
+      // A group clipped to (nearly) the whole canvas is a wrapper too (Figma exports a frame this way), not one
+      // artboard: its clip is dropped from the separated icons, each has its own box.
+      var wholeClip = function (el) {
+        var b = _unitBox(el, root);
+        return !!(b && b.clip && cw && ch && (b.x2 - b.x) >= 0.9 * cw && (b.y2 - b.y) >= 0.9 * ch);
+      };
       var wrappers = [], units = graphics(root);
-      while (units.length === 1 && _tagOf(units[0]) === 'g' && !/url\(/.test(window.getComputedStyle(units[0]).clipPath || '') && graphics(units[0]).length > 1) {
-        wrappers.push(units[0]); units = graphics(units[0]);
+      while (units.length === 1 && _tagOf(units[0]) === 'g' && graphics(units[0]).length > 1) {
+        var clipped = /url\(/.test(window.getComputedStyle(units[0]).clipPath || '');
+        if (clipped && !wholeClip(units[0])) break;
+        if (!clipped) wrappers.push(units[0]);
+        units = graphics(units[0]);
       }
       if (units.length < 2) return null;
       var boxes = [];
       units.forEach(function (el) { var b = _unitBox(el, root); if (b) { b.els = [el]; boxes.push(b); } });
       if (boxes.length < 2) return null;
 
-      var vb = (root.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
-      var cw = vb.length === 4 && vb[2] > 0 ? vb[2] : parseFloat(root.getAttribute('width')) || 0;
-      var ch = vb.length === 4 && vb[3] > 0 ? vb[3] : parseFloat(root.getAttribute('height')) || 0;
       if (!cw || !ch) { cw = Math.max.apply(null, boxes.map(function (b) { return b.x2; })); ch = Math.max.apply(null, boxes.map(function (b) { return b.y2; })); }
-      var tol = Math.min(cw, ch) * 0.02;
       var gap = function (a, b) { return Math.max(a.x - b.x2, b.x - a.x2, a.y - b.y2, b.y - a.y2); }; // ≤ 0: they overlap
-      // Parts that overlap or touch are one icon (repeat until nothing merges).
-      for (var merged = true; merged;) {
-        merged = false;
-        for (var i = 0; i < boxes.length && !merged; i++) {
-          for (var j = i + 1; j < boxes.length && !merged; j++) {
-            if (gap(boxes[i], boxes[j]) <= tol) {
-              var a = boxes[i], b = boxes[j];
-              boxes[i] = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), x2: Math.max(a.x2, b.x2), y2: Math.max(a.y2, b.y2), clip: a.clip && b.clip, els: a.els.concat(b.els) };
-              boxes.splice(j, 1); merged = true;
+      // Parts that overlap or lie within `tol` of each other are one icon (repeated until nothing merges).
+      var mergeNear = function (list, tol) {
+        var out = list.map(function (b) { return { x: b.x, y: b.y, x2: b.x2, y2: b.y2, clip: b.clip, els: b.els.slice() }; });
+        for (var changed = true; changed;) {
+          changed = false;
+          for (var i = 0; i < out.length; i++) {
+            for (var j = i + 1; j < out.length; j++) {
+              if (gap(out[i], out[j]) > tol) continue;
+              var a = out[i], b = out[j];
+              out[i] = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), x2: Math.max(a.x2, b.x2), y2: Math.max(a.y2, b.y2), clip: a.clip && b.clip, els: a.els.concat(b.els) };
+              out.splice(j, 1); j--; changed = true;
             }
           }
         }
-      }
+        return out;
+      };
+      var medianOf = function (list) {
+        var sz = list.map(function (b) { return Math.max(b.x2 - b.x, b.y2 - b.y); }).sort(function (p, q) { return p - q; });
+        return sz[Math.floor(sz.length / 2)];
+      };
+      var parts = boxes, tol = Math.min(cw, ch) * 0.02;
+      boxes = mergeNear(parts, tol);
+      // On a big page of small icons 2% of the canvas is wider than the space between two icons and joins
+      // neighbours: there the distance is taken from the icons' own size (a quarter of it).
+      if (boxes.length >= 2 && 0.25 * medianOf(boxes) < tol) boxes = mergeNear(parts, 0.25 * medianOf(boxes));
       if (boxes.length < 2) return null;
-      var sizes = boxes.map(function (b) { return Math.max(b.x2 - b.x, b.y2 - b.y); }).sort(function (p, q) { return p - q; });
-      var median = sizes[Math.floor(sizes.length / 2)], minGap = Infinity;
+      var median = medianOf(boxes), minGap = Infinity;
       boxes.forEach(function (p, pi) { boxes.forEach(function (q, qi) { if (pi < qi) minGap = Math.min(minGap, gap(p, q)); }); });
       var artboards = boxes.every(function (b) { return b.clip; });
       var strip = Math.max(cw, ch) >= 1.8 * Math.min(cw, ch) && minGap >= 0.15 * median;
-      if (!artboards && !strip) return null; // an ordinary icon with separate parts
+      // A page of icons: many icon-sized drawings with space between them, each small against the canvas.
+      var page = boxes.length >= 12 && minGap >= 0.15 * median && median <= 0.2 * Math.min(cw, ch);
+      if (!artboards && !strip && !page) return null; // an ordinary icon with separate parts
 
       // Reading order: rows top to bottom, then left to right.
       boxes.sort(function (p, q) { return Math.abs(p.y - q.y) > median / 2 ? p.y - q.y : p.x - q.x; });
@@ -552,7 +573,13 @@
         var parent = out;
         wrappers.forEach(function (wr) { var shell = wr.cloneNode(false); parent.appendChild(shell); parent = shell; });
         b.els.sort(function (p, q) { return order.indexOf(p) - order.indexOf(q); }).forEach(function (el) { parent.appendChild(el.cloneNode(true)); });
-        return { name: base + '-' + (n + 1) + '.svg', text: _slimSheetIcon(out) };
+        // An icon drawn as one element with an id (a sprite of <g id> icons) keeps that id as its name.
+        var own = b.els.length === 1 ? String(b.els[0].getAttribute('id') || '').trim() : '';
+        // without the sprite's own id suffix / prefix ("bellCrmZCI" → "bell"): they are added again on Generate
+        var cfg = (SF.state && SF.state.settings) || {};
+        [cfg.gIdSuffix, cfg.symbolSuffix, 'CrmZCI', '__s'].forEach(function (suf) { if (suf && own.length > suf.length && own.slice(-suf.length) === suf) own = own.slice(0, -suf.length); });
+        [cfg.symbolPrefix, 'zcicn-'].forEach(function (pre) { if (pre && own.length > pre.length && own.indexOf(pre) === 0) own = own.slice(pre.length); });
+        return { name: (own || base + '-' + (n + 1)) + '.svg', text: _slimSheetIcon(out) };
       });
     } catch (e) {
       return null; // could not be measured: keep the file as one icon
