@@ -179,7 +179,8 @@
     // parseExistingSprite records the sprite size in state — keep the loaded sprite's.
     var keepW = state.originalSpriteWidth, keepH = state.originalSpriteHeight;
     var parsed;
-    try { parsed = SF.parseExistingSprite(pair.svgText) || []; }
+    var spriteW = 0, spriteH = 0;
+    try { parsed = SF.parseExistingSprite(pair.svgText) || []; spriteW = state.originalSpriteWidth || 0; spriteH = state.originalSpriteHeight || 0; }
     finally { state.originalSpriteWidth = keepW; state.originalSpriteHeight = keepH; }
     if (!parsed.length) { SF.showToast('No icons found in ' + pair.svgName); return null; }
 
@@ -201,6 +202,8 @@
       if (conflict) { skipped.push({ name: ic.name, reason: conflict }); return; }
 
       ic.isExisting = false;           // laid out after the loaded sprite's icons
+      // ...unless nothing is loaded: then the uploaded sprite's own places are kept (Settings: keep uploaded positions)
+      if (ic.originalSpriteX !== undefined && typeof SF.rememberUploadPlace === 'function') SF.rememberUploadPlace(ic, ic.originalSpriteX, ic.originalSpriteY, base, spriteW, spriteH);
       ic.isNewlyParsed = true;
       ic.mergedFrom = base;
       ic.gId = SF.makeGId(ic.name);

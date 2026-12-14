@@ -54,6 +54,34 @@
    * Handle uploaded SVG icon files
    * @param {FileList} files
    */
+  /**
+   * Add icons from SVG texts (not files), in the given order: icons picked from the Icon Library.
+   * @param {Array<{name:string, text:string}>} list  name is a file-style name ("bell.svg")
+   * @param {{keepOrder?:boolean}} [options] keepOrder: the sprite places these icons in list order
+   * @returns {Array} the icons added (unsafe SVGs and names already in the list are left out and reported)
+   */
+  SF.addSvgTexts = function (list, options) {
+    options = options || {};
+    var added = [], rejected = [], unsafe = [];
+    (list || []).forEach(function (src) {
+      var bad = typeof SF.checkSvg === 'function' ? SF.checkSvg(String(src.text || '')) : [];
+      if (bad.length) { unsafe.push({ name: src.name, problems: bad }); return; }
+      var icon = SF.parseSVGFile(src.text, src.name);
+      if (!icon) return;
+      var conflict = SF.iconNameConflict(icon.name);
+      if (conflict) { rejected.push({ name: icon.name, reason: conflict }); return; }
+      icon.gId = SF.makeGId(icon.name);
+      icon.symbolId = SF.makeSymbolId(icon.name);
+      if (options.keepOrder) icon.keepListOrder = true;
+      state.icons.push(icon);
+      added.push(icon);
+    });
+    if (unsafe.length && typeof SF.showSvgRejected === 'function') SF.showSvgRejected(unsafe);
+    SF.renderIconList();
+    SF.reportDuplicateIcons(rejected);
+    return added;
+  };
+
   SF.handleSVGFiles = function (files, options) {
     options = options || {};
     var pending = 0;
@@ -135,6 +163,8 @@
           } else {
             icon.gId = SF.makeGId(icon.name);
             icon.symbolId = SF.makeSymbolId(icon.name);
+            // an icon separated from a sheet keeps the place it had in that file (Settings: keep uploaded positions)
+            if (src.at && typeof SF.rememberUploadPlace === 'function') SF.rememberUploadPlace(icon, src.at.x, src.at.y, file.name, src.at.sheetW, src.at.sheetH);
             state.icons.push(icon);
             addedIcons.push(icon);
             // Not added to the Library on upload: new icons go to the Library when the sprite is generated
@@ -218,6 +248,7 @@
     state.sourceCssClasses = {};
     state.sourceCssDims = {};
 
+    if (typeof SF.forgetGeneratedPlaces === 'function') SF.forgetGeneratedPlaces();
     var icons = SF.parseExistingSprite(svgText || '');
     if (!icons.length) {
       // Not a sprite of named icons (<symbol id> / <g id>). A page of icons drawn next to each other, or one plain

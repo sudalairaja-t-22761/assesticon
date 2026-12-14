@@ -311,6 +311,7 @@
     lines.push('</svg>');
 
     state.generatedSVG = lines.join('\n');
+    if (typeof SF.keepGeneratedPlaces === 'function') SF.keepGeneratedPlaces();
     return state.generatedSVG;
   };
 

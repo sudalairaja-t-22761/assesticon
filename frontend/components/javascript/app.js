@@ -987,6 +987,7 @@
       $('#setPadding').val(state.settings.padding);
       $('#setIconsPerRow').val(state.settings.iconsPerRow);
       $('#setMaxSpriteWidth').val(state.settings.maxSpriteWidth);
+      $('#setKeepUploadPositions').prop('checked', state.settings.keepUploadPositions !== false);
       $('#setGSuffix').val(state.settings.gSuffix);
       $('#setPrefix').val(state.settings.prefix);
       $('#setSSuffix').val(state.settings.symbolSuffix);
@@ -1033,6 +1034,7 @@
       state.settings.padding = parseInt($('#setPadding').val(), 10) || 0;
       state.settings.iconsPerRow = parseInt($('#setIconsPerRow').val(), 10) || 0;
       state.settings.maxSpriteWidth = parseInt($('#setMaxSpriteWidth').val(), 10) || 0;
+      state.settings.keepUploadPositions = $('#setKeepUploadPositions').is(':checked');
       var namingBefore = _namingNow();
       state.settings.gSuffix = $('#setGSuffix').val();
       state.settings.prefix = $('#setPrefix').val();

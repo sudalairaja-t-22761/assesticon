@@ -587,6 +587,7 @@ function createWorkflowRouter({ requireSession, repos }) {
             settings: {
                 spacing: num(s.spacing, 100), rowGap: num(s.rowGap, 100), padding: num(s.padding, 100),
                 iconsPerRow: num(s.iconsPerRow, 100), maxSpriteWidth: num(s.maxSpriteWidth, 10000),
+                keepUploadPositions: s.keepUploadPositions !== false,   // on unless switched off
                 gSuffix: str(s.gSuffix, 60), prefix: str(s.prefix, 60), symbolSuffix: str(s.symbolSuffix, 60),
                 // naming used before the current one: icons of a loaded sprite written with it are renamed
                 pastPrefixes: past(s.pastPrefixes), pastSuffixes: past(s.pastSuffixes), pastGSuffixes: past(s.pastGSuffixes)

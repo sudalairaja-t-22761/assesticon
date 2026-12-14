@@ -579,7 +579,8 @@
         var cfg = (SF.state && SF.state.settings) || {};
         [cfg.gIdSuffix, cfg.symbolSuffix, 'CrmZCI', '__s'].forEach(function (suf) { if (suf && own.length > suf.length && own.slice(-suf.length) === suf) own = own.slice(0, -suf.length); });
         [cfg.symbolPrefix, 'zcicn-'].forEach(function (pre) { if (pre && own.length > pre.length && own.indexOf(pre) === 0) own = own.slice(pre.length); });
-        return { name: (own || base + '-' + (n + 1)) + '.svg', text: _slimSheetIcon(out) };
+        // at: where the icon is in the uploaded file, so a sprite built from it can keep the same places
+        return { name: (own || base + '-' + (n + 1)) + '.svg', text: _slimSheetIcon(out), at: { x: _fix(b.x), y: _fix(b.y), sheetW: cw, sheetH: ch } };
       });
     } catch (e) {
       return null; // could not be measured: keep the file as one icon

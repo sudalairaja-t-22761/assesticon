@@ -29,6 +29,7 @@ window.SpriteForge = window.SpriteForge || {};
       padding: 5,
       iconsPerRow: 0, // 0 = unlimited (single row)
       maxSpriteWidth: 0, // 0 = auto-calculate balanced layout
+      keepUploadPositions: true, // icons separated from an uploaded sprite / sheet keep their places in it
       gSuffix: 'CrmZCI',
       prefix: 'zcicn-',
       symbolSuffix: '__s',
