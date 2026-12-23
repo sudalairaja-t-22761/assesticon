@@ -24,7 +24,15 @@
       attrs += ' fill="' + SF.escapeAttr(icon.rootFill) + '"';
     } else if (icon.colorMode === 'stroke') {
       attrs += ' fill="none"';
-      if (contentHasStroke) {
+      // An icon of a sprite in the CRM pattern: its <g class="strokeWQZCI"> gives every line 1.5 wide with round
+      // caps and joins. Outside the sprite the preview's root stands in for that <g>: the same class (so the
+      // sprite's rules apply as they do there) and the same look as attributes, for where the rules are not loaded.
+      var pattern = (' ' + (icon.gClass || '') + ' ').indexOf(' strokeWQZCI ') !== -1;
+      if (pattern) {
+        attrs += ' class="' + SF.escapeAttr(icon.gClass) + '"';
+        if (!contentHasStroke) attrs += ' stroke="' + SF.escapeAttr(icon.rootStroke || 'currentColor') + '"';
+        attrs += ' stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"';
+      } else if (contentHasStroke) {
         // Icon content manages its own strokes — don't add root stroke
       } else {
         // Bare shapes with no inline stroke (e.g. built-in library icons)

@@ -29,13 +29,24 @@
   //     the variable as its stroke and vector-effect="non-scaling-stroke";
   //   - a filled shape, or a stroke of another width, gets NO class (the class would make it hollow, or 1.5 wide):
   //     its base colour becomes the variable and it keeps only what differs from the group;
-  //   - other colours, stroke-opacity, clip paths, ids, d and transform stay as they are.
+  //   - any other fill colour becomes a variable of its own, named after its code:
+  //     fill="#D1DAD5" → fill="var(--zcicn-color-d1dad5)", with the value in :root (white stays white);
+  //   - other stroke colours, stroke-opacity, clip paths, ids, d and transform stay as they are.
   // Nothing changes how an icon is drawn: what does not fit a rule is left alone, and an icon that is already in
   // this pattern (a loaded sprite) is written back unchanged.
 
   var PATTERN_CLASS = 'strokeWQZCI';
   var PATTERN_VAR_NAME = '--zcicn-color-baseStroke';
   var PATTERN_VAR = 'var(' + PATTERN_VAR_NAME + ')';
+  var FILL_VAR_PREFIX = '--zcicn-color-';   // + the colour code: --zcicn-color-d1dad5
+  // A fill colour that is not the base colour, as its own variable (noted in ctx.fills for :root); '' if not a plain colour.
+  function fillVar(v, ctx) {
+    var c = plainColor(v);
+    if (!c || c === ctx.base) return '';
+    var name = FILL_VAR_PREFIX + c.slice(1);
+    ctx.fills[name] = c;
+    return 'var(' + name + ')';
+  }
   var PATTERN_RULES =
     '\t.' + PATTERN_CLASS + '{\n' +
     '\t\tfill: none;stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;\n' +
@@ -139,13 +150,28 @@
 
   /**
    * One icon in the pattern: { cls, fill, stroke, content } — the class / fill / stroke of its <g>, and its content.
-   * ctx: { base, usesBase } — the colour the variable stands for, and whether the variable was used.
+   * ctx: { base, usesBase, fills } — the colour the variable stands for, whether it was used, and the other fill variables.
    */
   function patternIcon(icon, ctx) {
     var look = groupLook(icon), base = ctx.base;
     var asIs = { cls: icon.gClass || '', fill: look.fill, stroke: look.stroke, content: icon.svgContent };
-    if (hasPatternClass(icon.gClass)) { asIs.fill = look.fill === 'none' ? '' : look.fill; return asIs; } // in the pattern already
-    if (!base || (icon.styleContent && /\bclass\s*=/.test(icon.svgContent || ''))) return asIs; // looks from its own classes
+    // An icon that is left as it is (already in the pattern, or styled by its own classes) still gets its fill
+    // colour codes as variables: only the value of the fill attribute changes, nothing else in its markup.
+    var fillsOnly = function () {
+      var one = function (value) {
+        var v = plainColor(value) === base ? PATTERN_VAR : fillVar(value, ctx);
+        if (v === PATTERN_VAR) ctx.usesBase = true;
+        return v;
+      };
+      asIs.content = String(asIs.content || '').replace(/(\sfill\s*=\s*")(#[0-9a-fA-F]{3,8}|black)(")/g, function (all, a, value, z) {
+        var v = one(value); return v ? a + v + z : all;
+      });
+      asIs.fill = one(asIs.fill) || asIs.fill;
+      return asIs;
+    };
+    if (hasPatternClass(icon.gClass)) { asIs.fill = look.fill === 'none' ? '' : look.fill; return fillsOnly(); } // in the pattern already
+    if (!base) return asIs;
+    if (icon.styleContent && /\bclass\s*=/.test(icon.svgContent || '')) return fillsOnly(); // looks from its own classes
 
     if (icon.fillDefault && look.fill === 'none') look.fill = '';   // no fill="none" on its root: see keepFills
     if (!look.stroke && icon.rootStroke) look.stroke = icon.rootStroke;   // the root's stroke, for shapes that have none
@@ -173,6 +199,7 @@
       } else {
         // the colour as the variable; the attributes the group's class already gives are removed
         if (isBase(el.getAttribute('fill'))) set.fill = PATTERN_VAR;
+        else { var own = fillVar(el.getAttribute('fill'), ctx); if (own) set.fill = own; }
         if (isBase(el.getAttribute('stroke'))) set.stroke = PATTERN_VAR;
         if (classed && String(el.getAttribute('fill')).toLowerCase() === 'none' &&
             String(lookOf(el.parentNode, g, 'fill')).toLowerCase() === 'none') drop.push('fill');
@@ -202,7 +229,17 @@
       orderAttrs(el);
     });
 
-    var gFill = classed ? '' : (isBase(look.fill) ? PATTERN_VAR : look.fill);
+    // a group inside the icon that gives its shapes a fill colour
+    Array.prototype.forEach.call(g.querySelectorAll('g[fill]'), function (el) {
+      if (el.closest('clipPath, mask, defs, pattern, symbol, marker') || el.hasAttribute('style') || el.hasAttribute('class')) return;
+      var v = isBase(el.getAttribute('fill')) ? PATTERN_VAR : fillVar(el.getAttribute('fill'), ctx);
+      if (!v) return;
+      if (v === PATTERN_VAR) ctx.usesBase = true;
+      el.setAttribute('fill', v); changed = true;
+    });
+
+    var gFill = classed ? '' : (isBase(look.fill) ? PATTERN_VAR : (fillVar(look.fill, ctx) || look.fill));
+    if (gFill !== look.fill && !classed) changed = true;
     var gStroke = isBase(look.stroke) ? PATTERN_VAR : look.stroke;
     if (gFill === PATTERN_VAR || gStroke === PATTERN_VAR) { ctx.usesBase = true; changed = true; }
     if (!changed) return asIs;
@@ -213,10 +250,13 @@
 
   // The <style> lines the pattern needs and the sprite does not have yet: the colour variable and the class rules.
   function patternStyle(existing, ctx, usesPattern) {
-    var out = [];
-    if (ctx.usesBase && ctx.base && !new RegExp(PATTERN_VAR_NAME + '\\s*:').test(existing)) {
-      out.push('\t:root {\n\t\t' + PATTERN_VAR_NAME + ': ' + ctx.base.toUpperCase() + ';\n\t}');
-    }
+    var out = [], vars = [];
+    var missing = function (name) { return !new RegExp(name + '\\s*:').test(existing); };
+    if (ctx.usesBase && ctx.base && missing(PATTERN_VAR_NAME)) vars.push(PATTERN_VAR_NAME + ': ' + ctx.base.toUpperCase() + ';');
+    Object.keys(ctx.fills || {}).sort().forEach(function (name) {
+      if (missing(name)) vars.push(name + ': ' + ctx.fills[name].toUpperCase() + ';');
+    });
+    if (vars.length) out.push('\t:root {\n\t\t' + vars.join('\n\t\t') + '\n\t}');
     if (usesPattern && !new RegExp('\\.' + PATTERN_CLASS + '\\s*\\{').test(existing)) out.push(PATTERN_RULES);
     return out;
   }
@@ -254,6 +294,25 @@
       if (icon.styleContent) allStyles += icon.styleContent + '\n';
     });
 
+    // A sprite that already says what its base variable is (a loaded sprite) keeps that colour as the base:
+    // counting again over the added icons could pick another colour, and the variable would then repaint them.
+    var given = new RegExp(PATTERN_VAR_NAME + '\\s*:\\s*([^;}]+)').exec(allStyles.replace(/\/\*[\s\S]*?\*\//g, ''));
+    var ctx = { base: (given && plainColor(given[1])) || baseColorOf(state.icons), usesBase: false, fills: {} };
+
+    // Fill colours written in the sprite's own class rules (".verticalstudioGrey { fill: #d1dad5; }") become
+    // variables too; the class and the shapes that use it stay as they are. White stays white.
+    var ruleFills = function (css) {
+      return String(css).replace(/(^|[;{\s])(fill\s*:\s*)(#[0-9a-fA-F]{3,8}|black)(?![\w-])/g, function (all, pre, prop, value) {
+        var v = plainColor(value) === ctx.base ? PATTERN_VAR : fillVar(value, ctx);
+        if (!v) return all;
+        if (v === PATTERN_VAR) ctx.usesBase = true;
+        return pre + prop + v;
+      });
+    };
+    allStyles = ruleFills(allStyles);
+    // (a sprite can keep its <style> inside <defs>)
+    allDefs = allDefs.replace(/(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi, function (all, open, css, close) { return open + ruleFills(css) + close; });
+
     if (allDefs.trim()) {
       lines.push('<defs>');
       lines.push(allDefs.trim());
@@ -261,7 +320,6 @@
     }
 
     // Every icon in the CRM sprite pattern (class + colour variable); see patternIcon above.
-    var ctx = { base: baseColorOf(state.icons), usesBase: false };
     var drawn = state.icons.map(function (icon) {
       try { return patternIcon(icon, ctx); }
       catch (e) { var look = groupLook(icon); return { cls: icon.gClass || '', fill: look.fill, stroke: look.stroke, content: icon.svgContent }; }
@@ -269,7 +327,7 @@
     var usesPattern = drawn.some(function (d) { return hasPatternClass(d.cls); });
 
     lines.push('<style type="text/css">');
-    patternStyle(allStyles, ctx, usesPattern).forEach(function (block) { lines.push(block); });
+    patternStyle(allStyles + allDefs, ctx, usesPattern).forEach(function (block) { lines.push(block); });
     if (allStyles.trim()) {
       lines.push(allStyles.trim());
     }

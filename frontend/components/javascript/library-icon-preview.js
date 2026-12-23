@@ -206,6 +206,15 @@
     );
   }
 
+  // With no size chosen the icon is shown at its own size (a 24 × 24 icon at 24 px), so a 1.5 line is 1.5 px on
+  // screen. Stretched into a fixed box it looked thicker than the width the panel names.
+  function ownBox(icon) {
+    var w = parseFloat(icon.width), h = parseFloat(icon.height);
+    if (!(w > 0 && h > 0)) return { width: '', height: '' };
+    var k = Math.min(1, 64 / Math.max(w, h));   // a very large drawing is still fitted into the panel
+    return { width: Math.round(w * k * 100) / 100 + 'px', height: Math.round(h * k * 100) / 100 + 'px' };
+  }
+
   function render() {
     if (!current) return;
     var c = colorOf(colorKey);
@@ -225,9 +234,10 @@
     var svg = current.svgContent ? coloredSvg(current.svgContent, c) : '';
     if (fit.overflow) svg = withViewBox(svg, fit.box);
     // Stroke width preview: the same override the iconStroke1 / iconStroke2 classes make in CRM.
-    if (svg && on && strokeW !== 1.5) svg = svg.replace(/<\/svg>\s*$/i, '<style>*{stroke-width:' + strokeW + ' !important}</style></svg>');
+    // (the sprite's line rule is "!important" too and reads --icon-stroke, so the variable is set as well)
+    if (svg && on && strokeW !== 1.5) svg = svg.replace(/<\/svg>\s*$/i, '<style>svg{--icon-stroke:' + strokeW + '}*{stroke-width:' + strokeW + ' !important}</style></svg>');
     $('#lppImg').attr('src', svg ? dataUri(svg) : (current.openPath || '')).attr('alt', baseName(current))
-      .css(z ? { width: z.px + 'px', height: z.px + 'px' } : { width: '', height: '' });
+      .css(z ? { width: z.px + 'px', height: z.px + 'px' } : ownBox(current));
     $('#lppPx').toggleClass('hidden', !z).text(z ? z.px + ' × ' + z.px + ' px' : '');
     $('#lppNote').toggleClass('hidden', !fit.overflow)
       .text(fit.overflow ? 'Part of this icon is drawn outside its viewBox, so CRM crops it. The preview shows the full drawing.' : '');

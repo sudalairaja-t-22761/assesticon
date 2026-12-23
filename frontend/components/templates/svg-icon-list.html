@@ -19,6 +19,13 @@
     </div>
   </div>
   <div class="panel-body panel-body-flush">
+    <!-- Stroke width for every new icon at once; each row has its own select too -->
+    <div class="icon-stroke-bar hidden" id="iconStrokeBar">
+      <label for="allStrokeWidth">Stroke width for all icons</label>
+      <select id="allStrokeWidth"></select>
+      <input type="number" id="allStrokeCustom" class="hidden" min="0.1" max="10" step="0.05" placeholder="px" aria-label="Custom stroke width in px for all icons">
+      <span class="icon-stroke-bar-hint"><span id="iconStrokeBarCount"></span> &middot; Original keeps each icon's own width &middot; one icon can be set on its own row</span>
+    </div>
     <div id="iconList" class="icon-list"></div>
   </div>
 </div>

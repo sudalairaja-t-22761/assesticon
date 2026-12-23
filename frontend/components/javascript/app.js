@@ -1491,7 +1491,7 @@
 
     // ---- Workspace Icon Customise Modal ----
     $(document).on('click', '.icon-card', function (e) {
-      if ($(e.target).closest('.icon-card-delete, .icon-name-input, .icon-card-drag, .icon-usage-copy').length) return;
+      if ($(e.target).closest('.icon-card-delete, .icon-name-input, .icon-card-drag, .icon-usage-copy, .icon-stroke').length) return;
       var index = parseInt($(this).attr('data-index'), 10);
       if (isNaN(index) || index < 0 || index >= state.icons.length) return;
       _workspaceModalIconIndex = index;

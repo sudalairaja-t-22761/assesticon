@@ -15,6 +15,7 @@
     $list.empty();
 
     $('#iconCount').text(state.icons.length);
+    if (typeof SF.syncStrokeWidthBar === 'function') SF.syncStrokeWidthBar();
 
     if (state.icons.length === 0) {
       $list.html('<div class="empty-state">' +
@@ -69,6 +70,7 @@
             '<div class="icon-meta">' +
               '<span class="icon-dims">' + SF.formatDim(icon.width) + ' &times; ' + SF.formatDim(icon.height) + 'px</span>' +
               '<span class="badge ' + badgeClass + '">' + badgeText + '</span>' +
+              (typeof SF.strokeWidthControl === 'function' ? SF.strokeWidthControl(icon, index) : '') +
               '<div class="icon-ids">' +
                 '<span class="icon-id-tag" title="G ID: ' + SF.escapeAttr(icon.gId) + '">g: ' + SF.escapeAttr(icon.gId) + '</span>' +
                 '<span class="icon-id-tag" title="Symbol ID: ' + SF.escapeAttr(icon.symbolId) + '">sym: ' + SF.escapeAttr(icon.symbolId) + '</span>' +

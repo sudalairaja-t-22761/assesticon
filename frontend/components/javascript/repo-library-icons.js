@@ -187,11 +187,13 @@
 
   function _standaloneSvg(icon, spriteStyle, spriteDefs) {
     var content = icon.svgContent || '';
-    var needsStyle = spriteStyle && /\bclass\s*=|var\(--/.test(content);
+    // the icon's group class counts too: it is written on the root (SF.buildPreviewAttrs), and its rules give the lines their width
+    var groupClass = icon.gClass ? '<g class="' + String(icon.gClass).replace(/"/g, '') + '"></g>' : '';
+    var needsStyle = spriteStyle && (!!groupClass || /\bclass\s*=|var\(--/.test(content));
     var needsDefs  = spriteDefs && (/url\(\s*#|\b(xlink:)?href\s*=\s*["']#/.test(content) || (needsStyle && _classesUseDefs(content, spriteStyle)));
     var rootAttrs  = SF.buildPreviewAttrs(icon);
     // Only this icon's share of the sprite's styles and <defs>, not all of them.
-    var own = needsStyle || needsDefs ? _onlyUsed(content, needsStyle ? spriteStyle : '', spriteDefs) : { style: '', defs: '' };
+    var own = needsStyle || needsDefs ? _onlyUsed(groupClass + content, needsStyle ? spriteStyle : '', spriteDefs) : { style: '', defs: '' };
     return '<svg xmlns="' + SVG_NAMESPACE + '" xmlns:xlink="' + XLINK_NAMESPACE + '" viewBox="' +
       icon.originX + ' ' + icon.originY + ' ' + icon.width + ' ' + icon.height +
       '" width="' + _num(icon.width) + '" height="' + _num(icon.height) + '"' + rootAttrs + '>' +
