@@ -20,7 +20,9 @@
  *   GET    /api/icon-categories         → { categories: [{ id, name, options, builtin, names[] }] }  Library icon categories;
  *                                         options: true gives its icons the Size + Stroke width options in the preview
  *   POST   /api/icon-categories         → { name, options? }  new category                                          [admin]
- *   PATCH  /api/icon-categories/:id     → { name?, options? }                                                       [admin]
+ *   PATCH  /api/icon-categories/:id     → { name?, options?, colored?, iconColors?, themeColors? }                  [admin]
+ *                                         iconColors: { icon: { primary, secondary, tertiary, quartenary } | null }
+ *                                         themeColors: { name: "#hex" | "" | null }   (colored icons; lib/icon-options.js)
  *   DELETE /api/icon-categories/:id     → not the built-in Stroke icons category                                    [admin]
  *   PUT    /api/icon-categories/:id/icons → { names[], enabled }  add / remove icons                                [admin]
  *   POST   /api/release/published       → { status: published|failed, name, version, tag, branch, commit?, subject?, error?, commits[]?, machine?, npmUser? }
@@ -1067,14 +1069,17 @@ function createWorkflowRouter({ requireSession, repos }) {
             res.status(err.status).json({ success: false, message: err.message });
         }
     });
-    const catList = async (req, res, extra) => res.json({ success: true, ...extra, categories: await cats.list(req) });
+    const catList = async (req, res, extra) => res.json({ success: true, ...extra, categories: await cats.list(req), ...(await cats.colors(req)) });
     router.get("/icon-categories", catWrap((req, res) => catList(req, res)));
     router.post("/icon-categories", requireRole(["admin"]), catWrap(async (req, res) => {
         const category = await cats.createCategory(req, req.body || {});
         await catList(req, res, { category });
     }));
     router.patch("/icon-categories/:id", requireRole(["admin"]), catWrap(async (req, res) => {
-        const category = await cats.updateCategory(req, req.params.id, req.body || {});
+        const b = req.body || {};
+        if (b.iconColors && typeof b.iconColors === "object") await cats.setIconColors(req, b.iconColors);
+        if (b.themeColors && typeof b.themeColors === "object") await cats.setThemeColors(req, b.themeColors);
+        const category = await cats.updateCategory(req, req.params.id, b);
         await catList(req, res, { category });
     }));
     router.delete("/icon-categories/:id", requireRole(["admin"]), catWrap(async (req, res) => {

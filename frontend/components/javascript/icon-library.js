@@ -954,8 +954,10 @@
     var lazyHosted = [];
     visible.forEach(function (icon, index) {
       // inline content (local / repository): data-URI; library/server (local dev): direct URL; hosted: lazy-load
+      // a colored icon is drawn in its own colours (icon-colors.js)
+      var isColored = !!(SF.iconColors && icon.svgContent && SF.iconColors.isColored(icon));
       var previewSrc = icon.svgContent
-        ? svgToDataUri(icon.svgContent)
+        ? svgToDataUri(isColored ? SF.iconColors.paintIcon(icon) : icon.svgContent)
         : (isHostedMode() ? '' : (icon.openPath || ''));
       if (!icon.svgContent && isHostedMode()) lazyHosted.push(index);
       var isSelected = !!(SF.libState.selected && SF.libState.selected[icon.id]);
@@ -976,7 +978,7 @@
           '<span></span>' +
         '</label>' +
         '<div class="lib-card-preview">' +
-          '<img alt="' + SF.escapeAttr(icon.name) + ' preview" loading="lazy" decoding="async" src="' + SF.escapeAttr(previewSrc) + '">' +
+          '<img' + (isColored ? ' class="lib-img-colored"' : '') + ' alt="' + SF.escapeAttr(icon.name) + ' preview" loading="lazy" decoding="async" src="' + SF.escapeAttr(previewSrc) + '">' +
           (isRepo && typeof SF.wfBadgeHtml === 'function' ? SF.wfBadgeHtml(icon) : '') +
         '</div>' +
         '<div class="saved-folder-actions lib-icon-actions">' +

@@ -137,9 +137,34 @@
   // opts: { size: 'S'…'XXL', stroke: 1 | 1.5 | 2 } for icons in a category with options.
   function code(icon, c, opts) {
     var name = baseName(icon), extra = classesFor(opts);
-    return '<crmutil-icon icon-name="' + name + '" icon-class="zcicn-' + name + ' ' + (usesStroke(icon) ? c.stroke : c.fill) +
+    // a colored icon takes its colours from its own class, never from a colour class
+    var paintClass = isColoredIcon(icon) ? SF.iconColors.className(icon) : (usesStroke(icon) ? c.stroke : c.fill);
+    return '<crmutil-icon icon-name="' + name + '" icon-class="zcicn-' + name + (paintClass ? ' ' + paintClass : '') +
       (extra.length ? ' ' + extra.join(' ') : '') + '"></crmutil-icon>';
   }
+  function isColoredIcon(icon) { return !!(SF.iconColors && SF.iconColors.isColored(icon)); }
+  function isAdmin() { return !!(SF.wf && SF.wf.role === 'admin'); }
+
+  // Colored icon: the variables its rules in svg-path.less set, as written there. Read only.
+  function coloredHtml(icon) {
+    var IC = SF.iconColors, decls = IC.declsOf(icon), theme = IC.theme();
+    var head = '<div class="lpp-colored-note">Colored icon · shown in its own colours' +
+      (decls.length ? ', as written in svg-path.less' : '') + '. The colour options above do not apply.</div>';
+    if (!decls.length) {   // no rule in the stylesheet (yet): the colours noted when it was uploaded, if any
+      var c = IC.colorsOf(icon);
+      decls = IC.SLOTS.filter(function (s) { return c[s]; }).map(function (s) { return ['--zcicn-' + s, theme[c[s]] ? 'var(--zcicn-' + c[s] + ')' : c[s]]; });
+      if (!decls.length) return head + '<div class="lpp-colored-note">svg-path.less has no rule for this icon: it is shown as it is drawn.</div>';
+    }
+    return head + decls.map(function (d) {
+      var ref = /^var\(\s*--zcicn-([\w-]+)\s*\)$/.exec(d[1]), hex = IC.resolve(ref ? ref[1] : d[1]);
+      return '<div class="lpp-slot">' +
+        '<span class="lpp-slot-dot" style="background:' + esc(hex || 'transparent') + '"></span>' +
+        '<span class="lpp-slot-name">' + esc(d[0]) + '</span>' +
+        '<span class="lpp-slot-value">' + esc(d[1]) + '</span>' +
+      '</div>';
+    }).join('');
+  }
+
   function sizeOf(k) { return SIZES.filter(function (z) { return z.key === k; })[0] || null; }
   function strokeOf(w) { return STROKES.filter(function (z) { return z.w === w; })[0] || STROKES[1]; }
   function classesFor(opts) {
@@ -177,6 +202,7 @@
               return '<button type="button" class="lpp-swatch" role="radio" data-color="' + c.key + '" style="--sw:' + c.hex + '" title="' + c.fill + '" aria-label="' + c.key + '"></button>';
             }).join('') +
           '</div>' +
+          '<div class="lpp-colored hidden" id="lppColored"></div>' +
           '<div class="lpp-cats hidden" id="lppCats"></div>' +
           '<div class="lpp-opts hidden" id="lppOpts">' +
             '<div class="lpp-label">Size</div>' +
@@ -231,7 +257,12 @@
     $('#lppStrokes [data-stroke]').each(function () { var a = +$(this).data('stroke') === strokeW; $(this).toggleClass('is-active', a).attr('aria-checked', a ? 'true' : 'false'); });
 
     var fit = current.svgContent ? measure(current) : { overflow: false };
-    var svg = current.svgContent ? coloredSvg(current.svgContent, c) : '';
+    // A colored icon is shown in its own colours only: the colour swatches are blocked for it.
+    var colored = isColoredIcon(current);
+    $('#lppSwatches').toggleClass('is-blocked', colored).attr('aria-disabled', colored ? 'true' : 'false')
+      .find('.lpp-swatch').prop('disabled', colored);
+    $('#lppColored').toggleClass('hidden', !colored).html(colored ? coloredHtml(current) : '');
+    var svg = !current.svgContent ? '' : colored ? SF.iconColors.paintIcon(current) : coloredSvg(current.svgContent, c);
     if (fit.overflow) svg = withViewBox(svg, fit.box);
     // Stroke width preview: the same override the iconStroke1 / iconStroke2 classes make in CRM.
     // (the sprite's line rule is "!important" too and reads --icon-stroke, so the variable is set as well)
@@ -244,7 +275,7 @@
     $('#lppCode').text(code(current, c, opts));
     var s = size(current);
     $('#lppSize').text(z ? 'Width: ' + z.px + 'px, Height: ' + z.px + 'px (' + z.cls + ')' : s ? 'Width: ' + s.w + 'px, Height: ' + s.h + 'px' : 'Size unknown');
-    var css = opts ? classCss(opts) : '';
+    var css = [colored ? SF.iconColors.rule(current) : '', opts ? classCss(opts) : ''].filter(Boolean).join('\n');
     $('#lppCssBox').toggleClass('hidden', !css);
     $('#lppCss').text(css);
     $('#libGrid .lib-card').removeClass('lib-previewing').filter(function () { return $(this).data('iconId') === current.id; }).addClass('lib-previewing');

@@ -275,7 +275,9 @@
     var svg = svgOf(icon), p = P();
     if (!svg || !p) return svg;
     var fit = p.measure(icon);
-    if (color) svg = p.coloredSvg(svg, color);
+    // a colored icon is shown in its own colours, never repainted (icon-colors.js)
+    if (SF.iconColors && SF.iconColors.isColored(icon)) svg = SF.iconColors.paintIcon(icon, svg);
+    else if (color) svg = p.coloredSvg(svg, color);
     return fit.overflow ? p.withViewBox(svg, fit.box) : svg;
   }
 

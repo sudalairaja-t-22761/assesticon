@@ -243,6 +243,31 @@
     });
   }
 
+  // Colored icons: their colours come from the ".zcicn-<name>-colored" rules of the repository's stylesheets
+  // (svg-path.less). Read after the sprites; the grid is drawn again when rules were found.
+  function _loadColoredRules(present) {
+    if (!SF.iconColors) return;
+    var read = function (text) {
+      if (SF.iconColors.readStylesheet(text) && typeof SF.renderLibraryGrid === 'function' && $('#libGrid').length) SF.renderLibraryGrid();
+    };
+    var sheets = (_cfg().files || []).filter(function (f) { return f && f.kind === 'styles' && present[f.name]; });
+    if (sheets.length) {
+      sheets.forEach(function (f) { _fetchText(f.name).then(function (res) { read(res.text); }, function () {}); });
+      return;
+    }
+    // The icon repository lists no stylesheet: the CRM UI library (api/master-library) has the same svg-path.less.
+    if (_coloredRulesAsked || !SF.masterLibraryUrl) return;
+    _coloredRulesAsked = true;
+    ['svg-path.less', 'svg-icons.less'].forEach(function (name) {
+      $.ajax({
+        url: SF.masterLibraryUrl('api/master-library/file?name=' + encodeURIComponent(name)), type: 'GET', dataType: 'text',
+        timeout: SF.MASTER_LIBRARY_TIMEOUT_MS || 90000, headers: SF.masterLibraryAuthHeaders ? SF.masterLibraryAuthHeaders() : {},
+        success: function (text) { read(text || ''); }
+      });
+    });
+  }
+  var _coloredRulesAsked = false;
+
   // ── add new icons to the repo sprite (appended, never overlapping) ──────
 
   function _escRe(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -1050,6 +1075,18 @@
     return (SF.libState && SF.libState.repoIcons || []).some(function (i) { return String(i.symbolId || '').toLowerCase() === id; });
   }
 
+  // The colour slots of an upload row (cached on the row); null when it cannot be a colored icon, or for non-admins
+  // (only an admin can put an icon into the Colored icons category).
+  function _upSlots(u) {
+    if (!SF.iconColors || !(SF.wf && SF.wf.role === 'admin')) return null;
+    if (u.slots === undefined) u.slots = SF.iconColors.toSlots(u.text);
+    return u.slots;
+  }
+  $(document).on('change', '#libUploadList .lib-upload-colored', function () {
+    var u = _up[+$(this).closest('.lib-upload-row').data('i')];
+    if (u) { u.colored = this.checked; _upRender(); }
+  });
+
   function _upRender() {
     var seen = {}, ok = _up.length > 0;
     $('#libUploadList').html(_up.map(function (u, i) {
@@ -1058,11 +1095,23 @@
       var empty = !key;
       if (key) seen[key] = true;
       if (dup || empty) ok = false;
-      var prev = u.text.replace(/<\?xml[^>]*\?>/, '').replace(/<!--[\s\S]*?-->/g, '');
+      // Color icon? (admins) A drawing with one to four colours can be added as a colored icon: its colours become
+      // the colour slots, each matched with the nearest theme colour, or kept as a new colour code.
+      var slots = _upSlots(u), colored = !!(slots && u.colored);
+      var shown = colored ? SF.iconColors.paint(slots.svg, slots.colors) : u.text;
+      var prev = shown.replace(/<\?xml[^>]*\?>/, '').replace(/<!--[\s\S]*?-->/g, '');
+      var ask = !slots ? '' :
+        '<label class="lib-upload-color" title="Add as a colored icon: shown in its own colours, used with the class zcicn-&lt;name&gt;-colored">' +
+          '<input type="checkbox" class="lib-upload-colored"' + (colored ? ' checked' : '') + '> Color icon</label>' +
+        (colored ? '<span class="lib-upload-slots">' + slots.found.map(function (f) {
+          return '<span class="lib-upload-slot" title="' + _escHtml(f.code + ' → ' + f.slot + (f.match ? ' = theme colour ' + f.match : ' = new colour code (nearest theme colour: ' + (f.nearest || 'none') + ')')) + '">' +
+            '<i style="background:' + _escHtml(f.code) + '"></i>' + _escHtml(f.match || f.code) + '</span>';
+        }).join('') + '</span>' : '');
       return '<div class="lib-upload-row' + (dup ? ' is-dup' : '') + '" data-i="' + i + '">' +
         '<div class="lib-upload-prev">' + prev + '</div>' +
         '<input type="text" class="form-input lib-upload-name" value="' + _escHtml(u.name) + '" placeholder="Icon name" autocomplete="off" spellcheck="false">' +
         (u.from ? '<span class="lib-upload-from" title="Separated from the sprite ' + _escHtml(u.from) + '">from ' + _escHtml(u.from) + '</span>' : '') +
+        ask +
         (dup ? '<span class="lib-upload-note">already in Library</span>' : '') +
         '<button type="button" class="lib-upload-remove" title="Remove">&times;</button></div>';
     }).join(''));
@@ -1135,13 +1184,29 @@
   });
   $(document).on('click', '#libUploadSubmit', function () {
     var $btn = $(this);
-    var items = _up.map(function (u) { return { name: SF.cleanFileName(u.name), text: u.text }; });
+    // a colored icon goes in with colour slots in place of its colour codes
+    var coloredNow = {};
+    var items = _up.map(function (u) {
+      var name = SF.cleanFileName(u.name), slots = u.colored ? _upSlots(u) : null;
+      if (slots) coloredNow[name] = slots.colors;
+      return { name: name, text: slots ? slots.svg : u.text };
+    });
     if (!items.length || $btn.is(':disabled')) return;
     $btn.prop('disabled', true).addClass('is-busy');
     $('#libUploadStatus').text('Adding to ' + (_cfg().repoName || 'repository') + '…').attr('class', 'upload-status');
     SF.addItemsToIconRepo(items, false).then(function (res) {
       $btn.removeClass('is-busy');
-      if (res && res.ok) { _upClose(); }
+      if (res && res.ok) {
+        _upClose();
+        // the new colored icons: into the Colored icons category, with the colours they were drawn in
+        var names = Object.keys(coloredNow);
+        if (names.length && SF.iconCategories && SF.iconCategories.markColored) {
+          SF.iconCategories.markColored(names)
+            .then(function () { return SF.iconCategories.setIconColors ? SF.iconCategories.setAllIconColors(coloredNow) : null; })
+            .then(function () { if (SF.showToast) SF.showToast(names.length + ' colored icon' + (names.length === 1 ? '' : 's') + ' added to Colored icons'); },
+                  function (e) { if (SF.showToast) SF.showToast('Added, but not marked as colored: ' + ((e && e.message) || 'error')); });
+        }
+      }
       else {
         $('#libUploadStatus').text((res && res.error) || 'Could not add icons').attr('class', 'upload-status error');
         _upRender();
@@ -1275,6 +1340,7 @@
         });
         r.icons = all;
         r.sprites = sprites;
+        _loadColoredRules(present);
         r.commit = commit;
         r.error = missing.length ? 'not found in branch: ' + missing.join(', ') : null;
         return all;

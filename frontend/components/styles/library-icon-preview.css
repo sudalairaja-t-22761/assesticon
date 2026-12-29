@@ -72,12 +72,12 @@
 .lcat-head { display: flex; align-items: center; justify-content: space-between; font-size: 16px; }
 .lcat-hint { font-size: 12px; line-height: 1.45; color: var(--text-tertiary); }
 .lcat-list { display: flex; flex-direction: column; gap: 6px; }
-.lcat-row { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border-light); border-radius: 8px; }
+.lcat-row { display: grid; grid-template-columns: 1fr auto auto auto auto auto; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border-light); border-radius: 8px; }
 .lcat-name, .lcat-new input[type="text"] { min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-input); color: var(--text-primary); font-size: 13px; }
 .lcat-count { font-size: 12px; color: var(--text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .lcat-opt { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); white-space: nowrap; cursor: pointer; }
 .lcat-builtin { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--bg-hover); color: var(--text-tertiary); }
-.lcat-new { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding-top: 10px; border-top: 1px solid var(--border-light); }
+.lcat-new { display: grid; grid-template-columns: 1fr auto auto auto; gap: 10px; align-items: center; padding-top: 10px; border-top: 1px solid var(--border-light); }
 @media (max-width: 560px) { .lcat-row, .lcat-new { grid-template-columns: 1fr auto; } }
 
 #libGrid .lib-card.lib-previewing { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
@@ -200,3 +200,36 @@ body.lps-open { overflow: hidden; }
   .lps { grid-template-columns: 1fr; grid-template-rows: auto 1fr; height: 100%; border-radius: 0; }
   .lps-side { max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--border-light); }
 }
+
+/* Colored icons (icon-colors.js): colour slots in the preview, theme colours in the Categories dialog */
+.lpp-swatches.is-blocked { opacity: .35; pointer-events: none; }
+.lpp-colored { display: flex; flex-direction: column; gap: 6px; }
+.lpp-colored.hidden, .lpp-slot-hex.hidden { display: none; }
+.lpp-colored-note { font-size: 11.5px; line-height: 1.4; color: var(--text-tertiary); }
+.lpp-slot { display: grid; grid-template-columns: 14px auto 1fr; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+.lpp-slot-dot { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--border); }
+.lpp-slot-select { min-width: 0; height: 26px; padding: 0 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-input); color: var(--text-primary); font-size: 12px; }
+.lpp-slot-hex, .lcat-color-hex, #lcatColorHex { width: 26px; height: 26px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: none; cursor: pointer; }
+.lpp-slot-value { color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.lcat-colors { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border-light); }
+.lcat-colors-head { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.lcat-colors-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 190px; overflow: auto; }
+.lcat-color { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 2px; border: 1px solid var(--border-light); border-radius: 8px; font-size: 12px; color: var(--text-secondary); }
+.lcat-color-x { border: 0; background: none; color: var(--text-tertiary); cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
+.lcat-color-x:hover { color: var(--danger); }
+/* a colored icon keeps its colours on the dark theme (the other thumbnails are inverted there) */
+[data-theme="dark"] #libGrid .lib-card-preview img.lib-img-colored { filter: none; }
+
+/* Categories dialog → "Edit icons" of one category */
+.lcat.is-editing > :not(.lcat-editor) { display: none; }
+.lcat-editor { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.lcat-editor.hidden { display: none; }
+.lcat-edit-add { grid-template-columns: 1fr auto; border-top: 0; padding-top: 0; }
+.lcat-edit-search { height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-input); color: var(--text-primary); font-size: 13px; }
+.lcat-icons { display: flex; flex-wrap: wrap; gap: 6px; max-height: 360px; overflow: auto; align-content: flex-start; }
+.lcat-icon { display: inline-flex; align-items: center; gap: 6px; padding: 4px 4px 4px 6px; border: 1px solid var(--border-light); border-radius: 8px; font-size: 12px; color: var(--text-secondary); }
+.lcat-icon img, .lcat-icon-none { width: 18px; height: 18px; flex: none; object-fit: contain; }
+.lcat-icon-none { display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--bg-hover); color: var(--text-tertiary); font-size: 11px; }
+.lcat-icon.is-missing { border-style: dashed; color: var(--text-tertiary); }
+.lcat-icon-x { border: 0; background: none; color: var(--text-tertiary); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 4px; border-radius: 4px; }
+.lcat-icon-x:hover, .lcat-icon-x:focus-visible { color: var(--danger); background: var(--bg-hover); }
